@@ -631,6 +631,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "usa a internet e a saída de áudio"]
     async fn live_silent_playback() {
+        // Com as mesmas proteções do app, que poderiam atrapalhar o áudio.
+        crate::guard::harden();
+        #[cfg(windows)]
+        assert!(crate::guard::blocks_new_code());
         let home = std::env::temp_dir().join(format!("spotirust-play-{}", std::process::id()));
         let t = Arc::new(Track {
             uri: "spotify:track:x".into(),

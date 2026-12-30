@@ -46,6 +46,17 @@ pub fn unseal(data: &[u8]) -> Result<Vec<u8>> {
     Ok(data.to_vec())
 }
 
+/// Tenta criar memória executável, como um shellcode faria.
+#[cfg(all(test, windows))]
+pub fn blocks_new_code() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *mut std::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: só reserva uma página; se conseguir, ela fica sem uso.
+    unsafe { VirtualAlloc(std::ptr::null_mut(), 4096, 0x3000, 0x40).is_null() }
+}
+
 #[cfg(windows)]
 mod sys {
     use anyhow::{Context, Result, bail};
