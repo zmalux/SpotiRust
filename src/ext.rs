@@ -131,7 +131,8 @@ async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, secs: u64
     let mut out = child.stdout.take().context("stdout")?;
     let mut err = child.stderr.take().context("stderr")?;
     let work = async {
-        let (mut msg, mut total) = (String::new(), 0);
+        // O yt-dlp escreve os erros na página de código do Windows, que não é UTF-8.
+        let (mut msg, mut total) = (Vec::new(), 0);
         let read = async {
             let mut b = vec![0; 32 << 10];
             loop {
@@ -143,9 +144,10 @@ async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, secs: u64
                 sink(&b[..n])?;
             }
         };
-        let errors = async { Ok(err.read_to_string(&mut msg).await?) };
+        let errors = async { Ok(err.read_to_end(&mut msg).await?) };
         tokio::try_join!(read, errors)?;
         if !child.wait().await?.success() || total == 0 {
+            let msg = String::from_utf8_lossy(&msg);
             let line = msg.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("sem resposta");
             bail!("{}", explain(line.trim_start_matches("ERROR: ")));
         }
@@ -688,7 +690,7 @@ mod tests {
         std::fs::create_dir_all(home.join("bin")).unwrap();
         let bin = home.join("bin/yt-dlp");
         // Devolve o último argumento como título e confere que ele vem depois de `--`.
-        std::fs::write(&bin, "#!/bin/sh\nfor a; do p=$l; l=$a; done\n[ \"$p\" = -- ] || exit 9\ncase $l in *falha*) echo 'ERROR: bloqueado' >&2; exit 1;; esac\nprintf '{\"id\":\"AAAAAAAAAAA\",\"title\":\"%s\"}' \"$l\"\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nfor a; do p=$l; l=$a; done\n[ \"$p\" = -- ] || exit 9\ncase $l in *falha*) printf 'ERROR: bloqueado \\222\\n' >&2; exit 1;; esac\nprintf '{\"id\":\"AAAAAAAAAAA\",\"title\":\"%s\"}' \"$l\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (_, t) = list(&home, &|_| {}, Source::YouTube, "ytsearch30:--exec x", false).await.unwrap();
         assert_eq!(t[0].name, "ytsearch30:--exec x");
