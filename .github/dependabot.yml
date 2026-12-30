@@ -8,3 +8,8 @@ updates:
     schedule: { interval: monthly }
     groups:
       cargo: { patterns: ["*"] }
+    # Estas precisam acompanhar a versão que a librespot usa.
+    ignore:
+      - { dependency-name: rodio, update-types: ["version-update:semver-minor", "version-update:semver-major"] }
+      - { dependency-name: sha2, update-types: ["version-update:semver-minor", "version-update:semver-major"] }
+      - { dependency-name: rand, update-types: ["version-update:semver-minor", "version-update:semver-major"] }
