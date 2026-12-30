@@ -19,16 +19,16 @@ librespot-protocol = { git = "https://github.com/librespot-org/librespot", rev =
 librespot-metadata = { git = "https://github.com/librespot-org/librespot", rev = "15e02e8", default-features = false, features = ["rustls-tls-native-roots"] }
 librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e8", default-features = false, features = ["rodio-backend", "rustls-tls-native-roots"] }
 log = "0.4"
-rand = "0.9"
+rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 ring = "0.17"
-rodio = { version = "0.21", default-features = false, features = ["playback", "mp3", "symphonia-aac", "symphonia-isomp4"] }
+rodio = { version = "0.22", default-features = false, features = ["playback", "mp3", "symphonia-aac", "symphonia-isomp4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "process", "io-util", "fs"] }
-tokio-tungstenite = "0.27"
+tokio-tungstenite = "0.28"
 
 [target.'cfg(not(windows))'.dependencies]
 open = "5"
