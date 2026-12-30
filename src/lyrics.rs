@@ -67,11 +67,9 @@ async fn from_spotify(session: &Session, t: &Track) -> Result<Lyrics> {
 async fn from_lrclib(t: &Track) -> Result<Lyrics> {
     let secs = (t.duration_ms / 1000).to_string();
     let artist = t.artists.first().map(|a| a.name.as_str()).unwrap_or_default();
-    let v: Value = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .user_agent(concat!("SpotiRust/", env!("CARGO_PKG_VERSION")))
-        .build()?
+    let v: Value = crate::net::client()
         .get("https://lrclib.net/api/get")
+        .timeout(std::time::Duration::from_secs(12))
         .query(&[
             ("track_name", t.name.as_str()),
             ("artist_name", artist),

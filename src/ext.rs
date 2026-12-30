@@ -1,15 +1,15 @@
-//! YouTube e SoundCloud pelo yt-dlp instalado na máquina.
+//! YouTube e SoundCloud pelo yt-dlp, sem conta em nenhum dos dois.
 //!
 //! O yt-dlp busca e entrega o áudio; aqui ele é só decodificado e tocado. O áudio fica
 //! na memória enquanto toca e nunca vai para o disco.
 
-use crate::{engine::Event, model::*};
+use crate::{engine::Event, model::*, tools::{self, Tools}};
 use anyhow::{Context, Result, anyhow, bail};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 use serde_json::Value;
 use std::{
     io::Cursor,
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     sync::{Arc, mpsc},
     time::Duration,
@@ -52,9 +52,6 @@ impl Source {
 const MAX_AUDIO: u64 = 80 << 20;
 /// Só formatos que o Symphonia decodifica (AAC e MP3).
 const FORMAT: &str = "ba[acodec^=mp4a]/ba[ext=m4a]/ba[acodec=mp3]/ba[ext=mp3]";
-const MISSING: &str = "Para YouTube e SoundCloud falta o yt-dlp. No Windows, abra o Terminal, \
-rode “winget install yt-dlp.yt-dlp” e reabra o SpotiRust.";
-
 /// Reconhece um link dos dois serviços. Qualquer outro endereço é recusado.
 pub fn source_of_link(link: &str) -> Option<Source> {
     let rest = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://"))?;
@@ -80,18 +77,26 @@ pub fn link(uri: &str) -> Option<String> {
     source_of_link(&url).map(|_| url)
 }
 
-fn binary(home: &Path) -> PathBuf {
-    let name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let mut places = vec![home.join("bin").join(name)];
-    // O winget cria o atalho aqui antes de o PATH do app ser atualizado.
-    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-        places.push(Path::new(&l).join("Microsoft/WinGet/Links").join(name));
+/// Aviso de espera para a pessoa.
+pub type Notify = dyn Fn(&str) + Send + Sync;
+
+async fn run(home: &Path, notify: &Notify, args: &[&str], target: &str, max: u64, secs: u64) -> Result<Vec<u8>> {
+    let t = tools::ensure(home, notify).await?;
+    let first = run_once(home, &t, args, target, max, secs).await;
+    // Quando um dos serviços muda, a saída costuma ser um yt-dlp mais novo.
+    if first.is_err() && tools::update(home, Duration::from_secs(6 * 3600)).await.unwrap_or(false) {
+        let t = tools::ensure(home, notify).await?;
+        return run_once(home, &t, args, target, max, secs).await;
     }
-    places.into_iter().find(|p| p.is_file()).unwrap_or_else(|| name.into())
+    first
 }
 
-async fn run(home: &Path, args: &[&str], target: &str, max: u64, secs: u64) -> Result<Vec<u8>> {
-    let mut cmd = tokio::process::Command::new(binary(home));
+async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, max: u64, secs: u64) -> Result<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(&t.ytdlp);
+    if let Some(q) = &t.qjs {
+        cmd.arg("--js-runtimes").arg(format!("quickjs:{}", q.display()));
+    }
+    cmd.arg("--cache-dir").arg(home.join("tools").join("cache"));
     cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--quiet"])
         .args(args)
         // Depois de `--` nada que a pessoa digite vira opção.
@@ -102,10 +107,7 @@ async fn run(home: &Path, args: &[&str], target: &str, max: u64, secs: u64) -> R
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => anyhow!(MISSING),
-        _ => anyhow!("yt-dlp não abriu: {e}"),
-    })?;
+    let mut child = cmd.spawn().context("o yt-dlp não abriu")?;
     let out = child.stdout.take().context("stdout")?;
     let mut err = child.stderr.take().context("stderr")?;
     let work = async {
@@ -120,13 +122,27 @@ async fn run(home: &Path, args: &[&str], target: &str, max: u64, secs: u64) -> R
         let ok = child.wait().await?.success();
         if !ok || data.is_empty() {
             let line = msg.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("sem resposta");
-            bail!("yt-dlp: {}", line.trim_start_matches("ERROR: "));
+            bail!("{}", explain(line.trim_start_matches("ERROR: ")));
         }
         Ok(data)
     };
     tokio::time::timeout(Duration::from_secs(secs), work)
         .await
         .map_err(|_| anyhow!("o yt-dlp demorou demais"))?
+}
+
+/// Traduz as recusas mais comuns; o resto passa como veio.
+fn explain(line: &str) -> String {
+    let has = |s: &str| line.contains(s);
+    if has("not a bot") {
+        "O YouTube recusou este endereço de internet agora. Tente de novo mais tarde.".into()
+    } else if has("DRM") {
+        "Esta faixa é protegida e só toca no app do SoundCloud.".into()
+    } else if has("Private video") || has("Video unavailable") || has("HTTP Error 404") {
+        "Esta música não está mais disponível.".into()
+    } else {
+        format!("yt-dlp: {line}")
+    }
 }
 
 fn entry(v: &Value, source: Source) -> Option<Track> {
@@ -190,7 +206,7 @@ fn parse(v: &Value, source: Source, official_first: bool) -> Vec<TrackRef> {
 }
 
 /// Busca por texto, ou abre um link de música, álbum ou playlist.
-pub async fn search(home: &Path, source: Source, q: &str) -> Result<(String, Vec<TrackRef>)> {
+pub async fn search(home: &Path, notify: &Notify, source: Source, q: &str) -> Result<(String, Vec<TrackRef>)> {
     let is_link = q.contains("://");
     let target = if is_link {
         source_of_link(q).context("Cole um link do YouTube, YouTube Music ou SoundCloud.")?;
@@ -202,15 +218,15 @@ pub async fn search(home: &Path, source: Source, q: &str) -> Result<(String, Vec
             Source::Spotify => bail!("fonte errada"),
         }
     };
-    let raw = run(home, &["--flat-playlist", "--playlist-end", "500", "-J"], &target, 40 << 20, 60).await?;
+    let raw = run(home, notify, &["--flat-playlist", "--playlist-end", "500", "-J"], &target, 40 << 20, 60).await?;
     let v: Value = serde_json::from_slice(&raw).context("resposta do yt-dlp")?;
     let title = if is_link { v["title"].as_str().unwrap_or("Link").to_string() } else { String::new() };
     Ok((title, parse(&v, source, !is_link)))
 }
 
-pub async fn fetch(home: &Path, uri: &str) -> Result<Arc<[u8]>> {
+pub async fn fetch(home: &Path, notify: &Notify, uri: &str) -> Result<Arc<[u8]>> {
     let url = link(uri).context("endereço inválido")?;
-    let data = run(home, &["--no-playlist", "-f", FORMAT, "-o", "-"], &url, MAX_AUDIO, 180).await?;
+    let data = run(home, notify, &["--no-playlist", "-f", FORMAT, "-o", "-"], &url, MAX_AUDIO, 180).await?;
     Ok(data.into())
 }
 
@@ -420,11 +436,11 @@ mod tests {
         // Devolve o último argumento como título e confere que ele vem depois de `--`.
         std::fs::write(&bin, "#!/bin/sh\nfor a; do p=$l; l=$a; done\n[ \"$p\" = -- ] || exit 9\ncase $l in *falha*) echo 'ERROR: bloqueado' >&2; exit 1;; esac\nprintf '{\"id\":\"AAAAAAAAAAA\",\"title\":\"%s\"}' \"$l\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (_, t) = search(&home, Source::YouTube, "--exec x").await.unwrap();
+        let (_, t) = search(&home, &|_| {}, Source::YouTube, "--exec x").await.unwrap();
         assert_eq!(t[0].name, "ytsearch30:--exec x");
-        let e = search(&home, Source::YouTube, "falha").await.unwrap_err();
+        let e = search(&home, &|_| {}, Source::YouTube, "falha").await.unwrap_err();
         assert!(e.to_string().contains("bloqueado"));
-        assert!(search(&home, Source::YouTube, "https://evil.net/x").await.is_err());
+        assert!(search(&home, &|_| {}, Source::YouTube, "https://evil.net/x").await.is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
 }

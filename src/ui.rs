@@ -21,11 +21,18 @@ use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 slint::include_modules!();
 
 const ROW_COVER: u32 = 80;
-const CARD_COVER: u32 = 288;
+const CARD_COVER: u32 = 200;
+/// Só para a tela cheia: sozinha, ocupa mais que 60 capas de linha.
 const BIG_COVER: u32 = 640;
-/// Capas pequenas mantidas na memória (cerca de 19 KB cada).
-const MAX_SMALL: usize = 200;
-const MAX_LARGE: usize = 40;
+
+/// Quantas capas de cada tamanho ficam na memória (19 KB, 117 KB e 1,2 MB cada).
+fn keep(size: u32) -> usize {
+    match size {
+        ROW_COVER => 120,
+        CARD_COVER => 24,
+        _ => 1,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -33,6 +40,7 @@ enum Slot {
     Card(usize),
     Page,
     Now,
+    Full,
 }
 
 #[derive(Default)]
@@ -63,7 +71,7 @@ impl Store {
     }
 
     fn put(&mut self, key: (String, u32), img: Image) {
-        let max = if key.1 == ROW_COVER { MAX_SMALL } else { MAX_LARGE };
+        let max = keep(key.1);
         let same = self.ready.keys().filter(|k| k.1 == key.1).count();
         if same >= max
             && let Some(old) = self
@@ -203,6 +211,7 @@ fn arrived(key: (String, u32), buf: Option<slint::SharedPixelBuffer<slint::Rgb8P
                     }
                 }
                 Slot::Page if *ui.page_url.borrow() == key.0 => ui.win.set_page_cover(img.clone()),
+                Slot::Full if ui.win.get_full() && *ui.now_url.borrow() == key.0 => ui.win.set_full_cover(img.clone()),
                 Slot::Now if *ui.now_url.borrow() == key.0 => ui.win.set_now_cover(img.clone()),
                 _ => {}
             }
@@ -275,10 +284,9 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             p.into_iter().map(|p| NavData { id: p.id.into(), title: p.name.into(), writable: p.writable }),
         ))),
         UiMsg::Account(n) => w.set_account(n.into()),
-        UiMsg::Login { busy, error, client_id } => {
+        UiMsg::Login { busy, error } => {
             w.set_login_busy(busy);
             w.set_login_error(error.into());
-            w.set_client_id(client_id.into());
         }
         UiMsg::Now(t) => {
             w.set_has_track(t.is_some());
@@ -288,7 +296,8 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_now_artist(t.artist_line().into());
             w.set_now_album(t.album.as_str().into());
             *ui.now_url.borrow_mut() = t.cover_large.clone();
-            w.set_now_cover(cover(&t.cover_large, BIG_COVER, Slot::Now));
+            w.set_now_cover(cover(&t.cover_large, CARD_COVER, Slot::Now));
+            full_cover(w);
         }
         UiMsg::Liked(on) => w.set_liked(on),
         UiMsg::Progress { playing, position_ms, duration_ms } => {
@@ -436,6 +445,18 @@ fn toggle_full(w: &AppWindow) {
     let on = !w.get_full();
     w.set_full(on);
     w.window().set_fullscreen(on);
+    full_cover(w);
+}
+
+/// A capa grande só existe enquanto a tela cheia está aberta.
+fn full_cover(w: &AppWindow) {
+    let url = with(|ui| ui.now_url.borrow().clone()).unwrap_or_default();
+    if w.get_full() {
+        w.set_full_cover(cover(&url, BIG_COVER, Slot::Full));
+    } else {
+        w.set_full_cover(Image::default());
+        with(|ui| ui.store.borrow_mut().ready.retain(|k, _| k.1 != BIG_COVER));
+    }
 }
 
 fn key(ui: &Ui, k: &str, ctrl: bool, shift: bool) -> bool {
@@ -536,14 +557,9 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_set_bitrate, |b| Cmd::SetBitrate(b as u16));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
     on!(on_set_device, |id| Cmd::SetDevice(id.into()));
-    on!(on_login, |id| Cmd::Login(id.into()));
+    on!(on_login, | | Cmd::Login);
     on!(on_cancel_login, | | Cmd::CancelLogin);
 
-    win.on_open_dashboard(|| {
-        if let Err(e) = open::that_detached("https://developer.spotify.com/dashboard") {
-            log::error!("abrir o navegador: {e}");
-        }
-    });
     let t = tx.clone();
     win.on_go(move |id| {
         if let Some(p) = Page::from_nav(&id) {

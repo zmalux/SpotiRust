@@ -2,7 +2,7 @@
 //! desenhar. Não conhece o Slint, o que permite testá-lo sem janela.
 
 use crate::{
-    api::{self, Api, RemoteCmd},
+    api::{Api, More, RemoteCmd},
     config::{Bookmark, Config},
     demo, engine,
     ext::{self, Source},
@@ -130,7 +130,7 @@ pub struct PageData {
     pub grid: bool,
     /// Texto para a página vazia.
     pub empty: String,
-    more: Option<String>,
+    more: Option<More>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub enum RowAction {
 
 pub enum Cmd {
     Start,
-    Login(String),
+    Login,
     CancelLogin,
     Logout,
     Nav(Page),
@@ -187,7 +187,7 @@ pub enum Cmd {
     SetDevice(String),
     Quit(oneshot::Sender<()>),
     // Respostas de tarefas em segundo plano.
-    Authorized(Result<Api>),
+    Authorized(Result<()>),
     Account(Result<(String, Vec<PlaylistRef>)>),
     Connected(u64, Result<engine::Local>),
     Engine(u64, engine::Event),
@@ -210,7 +210,7 @@ pub enum UiMsg {
     Loading(bool),
     Playlists(Vec<PlaylistRef>),
     Account(String),
-    Login { busy: bool, error: String, client_id: String },
+    Login { busy: bool, error: String },
     Now(Option<TrackRef>),
     Liked(bool),
     Progress { playing: bool, position_ms: u32, duration_ms: u32 },
@@ -252,6 +252,8 @@ pub struct App {
     ext_fetching: Option<String>,
     source: Source,
     connecting: bool,
+    /// A página atual espera a conexão para carregar.
+    waiting_api: bool,
     output: Output,
     /// Muda a cada troca de saída ou comando, para ignorar leituras velhas do aparelho.
     remote_gen: u64,
@@ -288,7 +290,7 @@ impl App {
         queue.repeat = Repeat::Off;
         App {
             themes: theme::load_all(&dir.join("themes")),
-            api: (!demo).then(|| Api::restore(&dir, &cfg.client_id)).flatten(),
+            api: None,
             dir,
             cfg,
             tx,
@@ -301,6 +303,7 @@ impl App {
             ext_fetching: None,
             source: Source::Spotify,
             connecting: false,
+            waiting_api: false,
             output: if demo { Output::Demo } else { Output::Local },
             remote_gen: 0,
             remote_ticks: 0,
@@ -388,7 +391,7 @@ impl App {
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Start => self.start(),
-            Cmd::Login(id) => self.login(id),
+            Cmd::Login => self.login(),
             Cmd::CancelLogin => {
                 // Quem espera o navegador bloqueia numa porta local; um pedido vazio a libera.
                 tokio::spawn(async {
@@ -399,18 +402,16 @@ impl App {
                 });
             }
             Cmd::Logout => self.logout(),
-            Cmd::Authorized(r) => match r {
-                Ok(api) => {
-                    self.api = Some(api);
-                    self.send(UiMsg::Login { busy: false, error: String::new(), client_id: self.cfg.client_id.clone() });
+            Cmd::Authorized(r) => {
+                let error = match &r {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("Não deu para entrar: {e:#}"),
+                };
+                self.send(UiMsg::Login { busy: false, error });
+                if r.is_ok() {
                     self.enter();
                 }
-                Err(e) => self.send(UiMsg::Login {
-                    busy: false,
-                    error: format!("Não deu para entrar: {e:#}"),
-                    client_id: self.cfg.client_id.clone(),
-                }),
-            },
+            }
             Cmd::Account(r) => match r {
                 Ok((name, lists)) => {
                     self.playlists = lists;
@@ -647,7 +648,6 @@ impl App {
         self.send_modes();
         self.send_plugins();
         self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation });
-        self.send(UiMsg::Login { busy: false, error: String::new(), client_id: self.cfg.client_id.clone() });
         self.toggle_wnp();
         if self.is_demo() {
             self.playlists = demo::playlists();
@@ -655,7 +655,7 @@ impl App {
             self.send(UiMsg::Playlists(self.playlists.clone()));
             self.page = Page::Home;
             self.show();
-        } else if self.api.is_some() {
+        } else if engine::has_credentials(&self.dir) {
             self.enter();
         } else {
             self.show();
@@ -666,45 +666,29 @@ impl App {
         self.page = Page::Home;
         self.back.clear();
         self.forward.clear();
+        // Sem API ainda, `show` abre a conexão e a página carrega quando ela chegar.
         self.show();
+    }
+
+    fn load_account(&self) {
         self.spawn_api(|api| async move {
             let r = async {
-                let (id, name) = api.me().await?;
-                let lists = api.playlists(&id).await?;
+                let (uri, name) = api.me().await?;
+                let lists = api.playlists(&uri).await?;
                 Ok((name, lists))
             };
             Ok(Some(Cmd::Account(r.await)))
         });
-        self.connect();
     }
 
-    fn login(&mut self, id: String) {
-        let id = id.trim().to_string();
-        let valid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
-        self.send(UiMsg::Login {
-            busy: valid,
-            error: if valid { String::new() } else { "O Client ID tem 32 letras e números. Copie do painel do Spotify.".into() },
-            client_id: id.clone(),
-        });
-        if !valid {
+    fn login(&mut self) {
+        if self.is_demo() || self.api.is_some() {
             return;
         }
-        self.cfg.client_id = id.clone();
-        self.save();
+        self.send(UiMsg::Login { busy: true, error: String::new() });
         let (dir, tx) = (self.dir.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let r = async {
-                let api = Api::login(&dir, &id).await?;
-                if !engine::has_credentials(&dir)
-                    && let Err(e) = engine::authorize(&dir).await
-                {
-                    // Sem o player ainda dá para navegar e controlar outros aparelhos.
-                    let _ = tx.send(Cmd::Toast(format!("O player não foi autorizado: {e:#}")));
-                }
-                Ok(api)
-            };
-            let r = r.await;
-            let _ = tx.send(Cmd::Authorized(r));
+            let _ = tx.send(Cmd::Authorized(engine::authorize(&dir).await));
         });
     }
 
@@ -720,7 +704,6 @@ impl App {
         self.remote_gen += 1;
         self.output = Output::Local;
         self.api = None;
-        api::forget(&self.dir);
         engine::forget(&self.dir);
         self.playing = false;
         self.loaded = false;
@@ -738,7 +721,7 @@ impl App {
     }
 
     fn connect(&mut self) {
-        if self.connecting || self.is_demo() || self.api.is_none() {
+        if self.connecting || self.is_demo() || self.page == Page::Login {
             return;
         }
         self.connecting = true;
@@ -748,13 +731,7 @@ impl App {
         let (bitrate, norm) = (self.cfg.bitrate, self.cfg.normalisation);
         tokio::spawn(async move {
             let ev = tx.clone();
-            let r = async {
-                if !engine::has_credentials(&dir) {
-                    engine::authorize(&dir).await?;
-                }
-                engine::Local::connect(&dir, bitrate, norm, move |e| drop(ev.send(Cmd::Engine(g, e)))).await
-            };
-            let r = r.await;
+            let r = engine::Local::connect(&dir, bitrate, norm, move |e| drop(ev.send(Cmd::Engine(g, e)))).await;
             let _ = tx.send(Cmd::Connected(g, r));
         });
     }
@@ -767,7 +744,14 @@ impl App {
         match r {
             Ok(l) => {
                 l.volume(self.cfg.volume);
+                let first = self.api.replace(Api::new(l.session())).is_none();
                 self.local = Some(l);
+                if first {
+                    self.load_account();
+                    if self.waiting_api {
+                        self.show();
+                    }
+                }
                 // A pessoa pediu para tocar enquanto a conexão abria.
                 if self.playing && matches!(self.output, Output::Local) {
                     self.load_current(self.pos_ms);
@@ -778,7 +762,16 @@ impl App {
                     self.playing = false;
                     self.send_progress();
                 }
-                self.toast(format!("O player não conectou: {e:#}"));
+                if self.waiting_api {
+                    self.waiting_api = false;
+                    self.send_page(Some(PageData {
+                        title: "Sem conexão com o Spotify".into(),
+                        empty: "Confira a internet e abra qualquer página para tentar de novo.".into(),
+                        ..Default::default()
+                    }));
+                    self.send(UiMsg::Loading(false));
+                }
+                self.toast(format!("O Spotify não conectou: {e:#}"));
             }
         }
     }
@@ -798,7 +791,7 @@ impl App {
     // Navegação
 
     fn go(&mut self, p: Page) {
-        if self.page == Page::Login && !self.is_demo() && self.api.is_none() {
+        if self.page == Page::Login {
             return;
         }
         if p.plugin().is_some_and(|id| !self.plugin(id)) {
@@ -826,6 +819,7 @@ impl App {
 
     fn show(&mut self) {
         self.page_gen += 1;
+        self.waiting_api = false;
         self.tracks.clear();
         let data = self.local_page();
         let wait = data.is_none() && self.page.view() == "browse";
@@ -841,11 +835,10 @@ impl App {
             return;
         }
         let (g, page, tx) = (self.page_gen, self.page.clone(), self.tx.clone());
-        let session = self.local.as_ref().map(|l| l.session());
         if let Page::Search(q, src @ (Source::YouTube | Source::SoundCloud)) = page {
             let home = self.dir.clone();
             tokio::spawn(async move {
-                let r = ext::search(&home, src, &q).await.map(|(title, tracks)| PageData {
+                let r = ext::search(&home, &notifier(&tx), src, &q).await.map(|(title, tracks)| PageData {
                     title: "Buscar".into(),
                     subtitle: if title.is_empty() { format!("“{q}” no {}", src.name()) } else { title },
                     tracks,
@@ -856,16 +849,19 @@ impl App {
             });
             return;
         }
-        let Some(api) = self.api.clone() else { return };
+        let Some(api) = self.api.clone() else {
+            self.waiting_api = true;
+            return self.connect();
+        };
         tokio::spawn(async move {
-            let r = load_page(&api, session, &page).await;
+            let r = load_page(&api, &page).await;
             let mut next = r.as_ref().ok().and_then(|d| d.more.clone());
             let mut n = r.as_ref().map(|d| d.tracks.len()).unwrap_or(0);
             if tx.send(Cmd::Loaded(g, r)).is_err() {
                 return;
             }
-            while let Some(path) = next.take().filter(|_| n < MAX_TRACKS) {
-                match api.track_page(&path).await {
+            while let Some(at) = next.take().filter(|_| n < MAX_TRACKS) {
+                match api.more(&at).await {
                     Ok((t, more)) => {
                         n += t.len();
                         next = more;
@@ -1019,7 +1015,7 @@ impl App {
         self.ext_fetching = Some(uri.clone());
         let (home, tx, job) = (self.dir.clone(), self.tx.clone(), self.ext_job);
         tokio::spawn(async move {
-            let r = ext::fetch(&home, &uri).await;
+            let r = ext::fetch(&home, &notifier(&tx), &uri).await;
             let _ = tx.send(Cmd::ExtReady(job, uri, r));
         });
     }
@@ -1696,19 +1692,22 @@ impl App {
     }
 }
 
-async fn load_page(
-    api: &Api,
-    session: Option<librespot_core::session::Session>,
-    page: &Page,
-) -> Result<PageData> {
+fn notifier(tx: &mpsc::UnboundedSender<Cmd>) -> impl Fn(&str) + Send + Sync + 'static {
+    let tx = tx.clone();
+    move |m| drop(tx.send(Cmd::Toast(m.into())))
+}
+
+async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
     Ok(match page {
         Page::Home => {
             let (recent, artists) = tokio::join!(api.recent(), api.top_artists());
+            let (tracks, mut cards) = recent?;
+            cards.extend(artists.unwrap_or_default());
             PageData {
                 title: "Início".into(),
                 subtitle: "Tocadas recentemente".into(),
-                tracks: recent?,
-                cards: artists.unwrap_or_default(),
+                tracks,
+                cards,
                 empty: "Seu histórico aparece aqui.".into(),
                 ..Default::default()
             }
@@ -1725,7 +1724,7 @@ async fn load_page(
             }
         }
         Page::Liked => {
-            let (tracks, more) = api.track_page("/me/tracks?limit=50").await?;
+            let (tracks, more) = api.liked(0).await?;
             PageData {
                 title: "Músicas curtidas".into(),
                 tracks,
@@ -1734,87 +1733,43 @@ async fn load_page(
                 ..Default::default()
             }
         }
-        Page::Playlist(id) => match playlist_page(api, id).await {
-            Err(e) if api::is_unavailable(&e) => {
-                let s = session.ok_or(e)?;
-                let (title, ids) = engine::playlist(&s, id).await?;
-                PageData {
-                    title,
-                    subtitle: "Playlist do Spotify".into(),
-                    tracks: api.tracks(&ids).await?,
-                    empty: "Playlist vazia.".into(),
-                    ..Default::default()
-                }
+        Page::Playlist(id) => {
+            let (c, tracks, more) = api.playlist(id).await?;
+            PageData {
+                title: c.title,
+                subtitle: c.subtitle,
+                cover: c.cover,
+                tracks,
+                more,
+                empty: "Playlist vazia.".into(),
+                ..Default::default()
             }
-            r => r?,
-        },
+        }
         Page::Album(id) => {
             let (c, tracks) = api.album(id).await?;
             PageData { title: c.title, subtitle: c.subtitle, cover: c.cover, tracks, ..Default::default() }
         }
         Page::Artist(id) => {
-            let (artist, albums) = tokio::try_join!(api.artist(id), api.artist_albums(id, 3))?;
-            // As mais tocadas saíram da Web API em 2026; vêm do protocolo do cliente.
-            let mut tracks = vec![];
-            if let Some(s) = session {
-                match engine::artist_top(&s, id).await {
-                    Ok(ids) => tracks = api.tracks(&ids).await?,
-                    Err(e) => log::warn!("mais tocadas: {e:#}"),
-                }
-            }
+            let (artist, tracks, cards) = api.artist(id).await?;
             PageData {
                 title: artist.title,
                 subtitle: "Artista".into(),
                 cover: artist.cover,
                 grid: tracks.is_empty(),
                 tracks,
-                cards: albums.into_iter().map(|(_, c)| c).collect(),
-                ..Default::default()
-            }
-        }
-        Page::NewReleases => {
-            let mut all = vec![];
-            let ids = api.followed_artists().await?;
-            // Quatro por vez para não estourar o limite de pedidos.
-            for chunk in ids.chunks(4) {
-                let got = futures_util::future::try_join_all(chunk.iter().map(|id| api.artist_albums(id, 1))).await?;
-                all.extend(got.into_iter().flatten());
-            }
-            all.sort_by(|a, b| b.0.cmp(&a.0));
-            let mut seen = std::collections::HashSet::new();
-            let cards: Vec<Card> = all
-                .into_iter()
-                .filter(|(_, c)| seen.insert(c.uri.clone()))
-                .take(60)
-                .map(|(date, mut c)| {
-                    c.subtitle = format!("{date} · {}", c.subtitle.split(" · ").nth(1).unwrap_or_default());
-                    c
-                })
-                .collect();
-            PageData {
-                title: "Lançamentos".into(),
-                subtitle: "Dos artistas que você segue".into(),
                 cards,
-                grid: true,
-                empty: "Siga alguns artistas para ver os lançamentos.".into(),
                 ..Default::default()
             }
         }
+        Page::NewReleases => PageData {
+            title: "Lançamentos".into(),
+            subtitle: "Dos artistas que você segue".into(),
+            cards: api.new_releases().await?,
+            grid: true,
+            empty: "Siga alguns artistas para ver os lançamentos.".into(),
+            ..Default::default()
+        },
         other => return Err(anyhow!("página sem carregador: {other:?}")),
-    })
-}
-
-async fn playlist_page(api: &Api, id: &str) -> Result<PageData> {
-    let first = format!("/playlists/{id}/items?limit=100");
-    let (info, (tracks, more)) = tokio::try_join!(api.playlist_info(id), api.track_page(&first))?;
-    Ok(PageData {
-        title: info.title,
-        subtitle: info.subtitle,
-        cover: info.cover,
-        tracks,
-        more,
-        empty: "Playlist vazia.".into(),
-        ..Default::default()
     })
 }
 
@@ -2005,13 +1960,6 @@ mod tests {
         }
         assert!(!r.app.playing);
         assert!(r.toasts.lock().unwrap().last().unwrap().contains("Três"));
-    }
-
-    #[tokio::test]
-    async fn bad_client_id_never_opens_the_browser() {
-        let mut r = Rig::new("login");
-        r.app.handle(Cmd::Login("não é um id".into()));
-        assert!(r.app.cfg.client_id.is_empty());
     }
 
     fn outside(id: &str) -> TrackRef {

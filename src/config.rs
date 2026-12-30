@@ -17,7 +17,6 @@ pub struct Bookmark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub client_id: String,
     pub theme: String,
     pub volume: f32,
     pub bitrate: u16,
@@ -33,7 +32,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            client_id: String::new(),
             theme: crate::theme::DEFAULT_THEME.into(),
             volume: 0.6,
             bitrate: 320,
@@ -62,7 +60,7 @@ pub fn home() -> PathBuf {
 }
 
 /// Grava num arquivo temporário e renomeia, para uma queda não corromper o original.
-/// No Unix o arquivo só pode ser lido pelo dono, porque também serve para os tokens.
+/// No Unix o arquivo só pode ser lido pelo dono, porque guarda dados da conta.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     if let Some(d) = path.parent() {

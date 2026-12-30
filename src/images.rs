@@ -1,7 +1,6 @@
 //! Capas: baixa, reduz ao tamanho em que serão desenhadas e guarda poucas na memória.
 
 use slint::{Rgb8Pixel, SharedPixelBuffer};
-use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 
 const MAX_BYTES: usize = 8 << 20;
@@ -14,16 +13,9 @@ pub async fn load(url: &str, size: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> 
     if !url.starts_with("https://") {
         return None;
     }
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    static SLOTS: Semaphore = Semaphore::const_new(6);
-    let client = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .expect("cliente HTTP")
-    });
+    static SLOTS: Semaphore = Semaphore::const_new(3);
     let _slot = SLOTS.acquire().await.ok()?;
-    let res = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let res = crate::net::client().get(url).timeout(std::time::Duration::from_secs(20)).send().await.ok()?.error_for_status().ok()?;
     if res.content_length().is_some_and(|n| n as usize > MAX_BYTES) {
         return None;
     }

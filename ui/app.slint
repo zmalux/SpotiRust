@@ -186,6 +186,7 @@ export component AppWindow inherits Window {
     in property <string> now-artist;
     in property <string> now-album;
     in property <image> now-cover;
+    in property <image> full-cover;
     in property <bool> has-track;
     in property <bool> playing;
     in property <float> progress;
@@ -214,7 +215,6 @@ export component AppWindow inherits Window {
 
     in property <bool> login-busy;
     in property <string> login-error;
-    in-out property <string> client-id;
     in property <string> toast;
     in-out property <bool> full;
 
@@ -239,12 +239,12 @@ export component AppWindow inherits Window {
     callback set-bitrate(int);
     callback set-normalisation(bool);
     callback set-device(string);
-    callback login(string);
+    callback login();
     callback cancel-login;
-    callback open-dashboard;
     callback key(string, bool, bool) -> bool;
 
     property <length> list-row: 52px;
+    property <length> list-width <=> list.width;
     public function focus-search() { search-field.take-focus(); }
     public function scroll(rows: int) {
         list.content-y = clamp(list.content-y - rows * list-row, min(0px, list.visible-height - list.content-height), 0px);
@@ -280,38 +280,8 @@ export component AppWindow inherits Window {
                             Image { source: @image-url("../assets/icons/logo.svg"); width: 44px; height: 44px; }
                             PageTitle { text: "SpotiRust"; vertical-alignment: center; }
                         }
-                        Note { text: "Para usar sua biblioteca, o Spotify pede um app de desenvolvedor no seu nome. É grátis, exige Premium e só precisa ser feito uma vez."; }
+                        Note { text: "Entre com a sua conta Premium. O navegador abre a página do Spotify e a sua senha nunca passa pelo SpotiRust."; }
                         Rectangle { height: 4px; }
-                        Text { color: Theme.text; wrap: word-wrap; text: "1. Abra o painel do Spotify e crie um app com a opção Web API."; }
-                        Text { color: Theme.text; wrap: word-wrap; text: "2. Em Redirect URI, cole este endereço:"; }
-                        Rectangle {
-                            height: 38px;
-                            background: Theme.card;
-                            border-radius: 4px;
-                            uri := TextInput {
-                                x: 12px;
-                                width: parent.width - 24px;
-                                height: 100%;
-                                read-only: true;
-                                single-line: true;
-                                vertical-alignment: center;
-                                color: Theme.button;
-                                text: "http://127.0.0.1:8898/login";
-                                accessible-label: "Redirect URI";
-                            }
-                        }
-                        HorizontalLayout {
-                            alignment: start;
-                            spacing: 10px;
-                            TextButton { text: "Copiar endereço"; clicked => { uri.select-all(); uri.copy(); } }
-                            TextButton { text: "Abrir o painel do Spotify"; clicked => { root.open-dashboard(); } }
-                        }
-                        Text { color: Theme.text; wrap: word-wrap; text: "3. Copie o Client ID do app e cole aqui:"; }
-                        Field {
-                            placeholder: "Client ID";
-                            text <=> root.client-id;
-                            accepted(t) => { if (!root.login-busy) { root.login(t); } }
-                        }
                         HorizontalLayout {
                             alignment: start;
                             spacing: 10px;
@@ -319,12 +289,12 @@ export component AppWindow inherits Window {
                                 primary: true;
                                 enabled: !root.login-busy;
                                 text: root.login-busy ? "Aguardando o navegador…" : "Entrar com o Spotify";
-                                clicked => { root.login(root.client-id); }
+                                clicked => { root.login(); }
                             }
                             if root.login-busy: TextButton { text: "Cancelar"; clicked => { root.cancel-login(); } }
                         }
                         if root.login-error != "": Text { text: root.login-error; color: #ff7a6b; wrap: word-wrap; }
-                        Note { font-size: 12px; text: "O navegador abre duas vezes: uma para a biblioteca e outra para o player. Sua senha nunca passa pelo SpotiRust."; }
+                        Note { font-size: 12px; text: "Músicas do YouTube e do SoundCloud funcionam sem outra conta."; }
                     }
                 }
             }
@@ -525,7 +495,7 @@ export component AppWindow inherits Window {
                                                         Text { text: r.artist; font-size: 12px; color: Theme.subtext; overflow: elide; horizontal-stretch: 1; }
                                                     }
                                                 }
-                                                Text { text: r.album; preferred-width: 0; horizontal-stretch: 2; color: Theme.subtext; overflow: elide; vertical-alignment: center; }
+                                                Text { text: r.album; width: root.list-width * 0.3; color: Theme.subtext; overflow: elide; vertical-alignment: center; }
                                                 Text { text: r.time; width: 56px; color: Theme.subtext; horizontal-alignment: right; vertical-alignment: center; }
                                             }
                                         }
@@ -792,7 +762,7 @@ export component AppWindow inherits Window {
                     Rectangle {
                         height: parent.width;
                         background: Theme.card;
-                        Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
+                        Image { width: 100%; height: 100%; source: root.full-cover; image-fit: cover; }
                     }
                     Text { text: root.now-title; font-size: 30px; font-weight: 700; color: Theme.text; overflow: elide; }
                     Text { text: root.now-artist + " · " + root.now-album; font-size: 16px; color: Theme.subtext; overflow: elide; }

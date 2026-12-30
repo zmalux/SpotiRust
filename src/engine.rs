@@ -1,11 +1,10 @@
 //! Áudio local pela librespot: login, sessão e player.
 
-use crate::{api::DONE_HTML, model::format_ms};
+use crate::model::format_ms;
 use anyhow::{Context, Result, anyhow};
 use librespot_core::{
     SpotifyUri, authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
 };
-use librespot_metadata::{Artist, Metadata, Playlist};
 use librespot_oauth::OAuthClientBuilder;
 use librespot_playback::{
     audio_backend,
@@ -21,6 +20,11 @@ use std::{
     },
     time::Duration,
 };
+
+const REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
+const DONE_HTML: &str = "<!doctype html><meta charset=utf-8><title>SpotiRust</title>\
+<body style='font:18px system-ui;background:#141416;color:#f4f1ec;padding:4em'>\
+<h1>Pronto</h1><p>Pode fechar esta aba e voltar ao SpotiRust.</p>";
 
 /// A librespot só informa a recusa da chave de áudio no log, então o logger marca aqui.
 static KEY_REFUSED: AtomicBool = AtomicBool::new(false);
@@ -106,7 +110,7 @@ async fn open_session(dir: &Path) -> Result<Session> {
 pub async fn authorize(dir: &Path) -> Result<()> {
     let id = SessionConfig::default().client_id;
     let token = tokio::task::spawn_blocking(move || {
-        OAuthClientBuilder::new(&id, crate::api::REDIRECT_URI, vec!["streaming"])
+        OAuthClientBuilder::new(&id, REDIRECT_URI, vec!["streaming"])
             .open_in_browser()
             .with_custom_message(DONE_HTML)
             .build()?
@@ -206,27 +210,6 @@ impl Drop for Local {
     fn drop(&mut self) {
         self.session.shutdown();
     }
-}
-
-// Dados que a Web API não entrega mais e o protocolo do cliente ainda entrega.
-
-fn track_ids<'a>(uris: impl Iterator<Item = &'a SpotifyUri>, max: usize) -> Vec<String> {
-    uris.filter(|u| matches!(u, SpotifyUri::Track { .. }))
-        .take(max)
-        .map(|u| u.to_id())
-        .collect()
-}
-
-/// Playlists feitas pelo próprio Spotify respondem 404 na Web API.
-pub async fn playlist(session: &Session, id: &str) -> Result<(String, Vec<String>)> {
-    let p = Playlist::get(session, &SpotifyUri::from_uri(&format!("spotify:playlist:{id}"))?).await?;
-    Ok((p.name().to_string(), track_ids(p.tracks(), 500)))
-}
-
-pub async fn artist_top(session: &Session, id: &str) -> Result<Vec<String>> {
-    let a = Artist::get(session, &SpotifyUri::from_uri(&format!("spotify:artist:{id}"))?).await?;
-    let top = a.top_tracks.for_country(&session.country());
-    Ok(track_ids(top.iter(), 20))
 }
 
 /// Playlist de rádio baseada numa faixa.

@@ -9,9 +9,11 @@ mod ext;
 mod images;
 mod lyrics;
 mod model;
+mod net;
 mod plugins;
 mod queue;
 mod theme;
+mod tools;
 mod ui;
 mod wnp;
 
