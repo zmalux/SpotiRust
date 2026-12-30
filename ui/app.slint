@@ -313,7 +313,7 @@ export component AppWindow inherits Window {
                         NavItem { icon: @image-url("../assets/icons/home.svg"); text: "Início"; active: root.nav == "home"; clicked => { root.go("home"); } }
                         NavItem { icon: @image-url("../assets/icons/search.svg"); text: "Buscar"; active: root.nav == "search"; clicked => { root.go("search"); root.action("focus-search"); } }
                         NavItem { icon: @image-url("../assets/icons/heart.svg"); text: "Músicas curtidas"; active: root.nav == "liked"; clicked => { root.go("liked"); } }
-                        NavItem { icon: @image-url("../assets/icons/cloud.svg"); text: "YouTube e SoundCloud"; active: root.nav == "external"; clicked => { root.go("external"); } }
+                        NavItem { icon: @image-url("../assets/icons/cloud.svg"); text: "YT e SoundCloud"; active: root.nav == "external"; clicked => { root.go("external"); } }
                         NavItem { icon: @image-url("../assets/icons/queue.svg"); text: "Fila"; active: root.nav == "queue"; clicked => { root.go("queue"); } }
                         if root.on-lyrics: NavItem { icon: @image-url("../assets/icons/lyrics.svg"); text: "Letra"; active: root.nav == "lyrics"; clicked => { root.go("lyrics"); } }
                         if root.on-releases: NavItem { icon: @image-url("../assets/icons/releases.svg"); text: "Lançamentos"; active: root.nav == "releases"; clicked => { root.go("releases"); } }
@@ -626,7 +626,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Atalhos"; }
-                                Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   /: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }
+                                Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   / ou Ctrl+K: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Conta"; }
                                 HorizontalLayout {
@@ -764,8 +764,8 @@ export component AppWindow inherits Window {
                         background: Theme.card;
                         Image { width: 100%; height: 100%; source: root.full-cover; image-fit: cover; }
                     }
-                    Text { text: root.now-title; font-size: 30px; font-weight: 700; color: Theme.text; overflow: elide; }
-                    Text { text: root.now-artist + " · " + root.now-album; font-size: 16px; color: Theme.subtext; overflow: elide; }
+                    Text { text: root.has-track ? root.now-title : "Nada tocando"; font-size: 30px; font-weight: 700; color: Theme.text; overflow: elide; }
+                    Text { text: root.has-track ? root.now-artist + " · " + root.now-album : ""; font-size: 16px; color: Theme.subtext; overflow: elide; }
                     Bar { label: "Posição"; value: root.progress; moved-to(v) => { root.seek(v); } }
                     HorizontalLayout {
                         alignment: center;

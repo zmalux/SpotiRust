@@ -426,6 +426,32 @@ mod tests {
         assert!(decode((&b"nada"[..]).into()).is_err());
     }
 
+    /// Busca e baixa uma música de verdade em cada serviço.
+    async fn live(source: Source, q: &str) {
+        let home = std::env::temp_dir().join(format!("spotirust-live-{}-{}", source.name(), std::process::id()));
+        let t0 = std::time::Instant::now();
+        let (_, t) = search(&home, &|m| println!("{m}"), source, q).await.unwrap();
+        println!("{}: {} resultados em {:?}", source.name(), t.len(), t0.elapsed());
+        let t0 = std::time::Instant::now();
+        let song = t.iter().find(|t| (60_000..400_000).contains(&t.duration_ms)).unwrap();
+        let data = fetch(&home, &|_| {}, &song.uri).await.unwrap();
+        println!("{}: {} KB em {:?}", source.name(), data.len() / 1024, t0.elapsed());
+        assert!(decode(data).unwrap().take(200_000).any(|s| s.abs() > 0.01));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_soundcloud() {
+        live(Source::SoundCloud, "lofi").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_youtube() {
+        live(Source::YouTube, "jazz piano").await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn runs_the_helper_safely() {

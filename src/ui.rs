@@ -488,6 +488,11 @@ fn key(ui: &Ui, k: &str, ctrl: bool, shift: bool) -> bool {
             w.invoke_scroll(-1);
             return true;
         }
+        // O Slint entrega Ctrl+letra como a própria letra.
+        ("k" | "l", true) => {
+            w.invoke_focus_search();
+            return true;
+        }
         ("left", true) => return send(Cmd::Prev),
         ("right", true) => return send(Cmd::Next),
         ("up", true) => return send(Cmd::VolumeStep(0.05)),
@@ -499,7 +504,7 @@ fn key(ui: &Ui, k: &str, ctrl: bool, shift: bool) -> bool {
     }
     if ctrl {
         return match k {
-            "q" | "\u{11}" => {
+            "q" => {
                 let _ = slint::quit_event_loop();
                 true
             }

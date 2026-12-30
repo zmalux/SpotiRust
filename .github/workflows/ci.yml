@@ -1,0 +1,72 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Medir a RAM
+        shell: pwsh
+        run: |
+          $env:SPOTIRUST_HOME = "$env:RUNNER_TEMP\perfil"
+          foreach ($m in @(@("--demo"), @("--login"))) {
+            $p = Start-Process target\release\spotirust.exe -ArgumentList $m -PassThru
+            Start-Sleep 10
+            $p.Refresh()
+            if ($p.HasExited) { throw "o app fechou sozinho ($m)" }
+            $line = "{0}: conjunto de trabalho {1:N1} MB, memória privada {2:N1} MB, {3} threads" -f "$m", ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB), $p.Threads.Count
+            $line | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+            Stop-Process $p
+          }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: spotirust-windows-x64
+          path: target/release/spotirust.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  # Os dois serviços podem recusar endereços de datacenter, então isto só informa.
+  fontes-externas:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked installs_for_real -- --ignored --nocapture
+      - run: cargo test --locked live_soundcloud -- --ignored --nocapture
+      - if: always()
+        run: cargo test --locked live_youtube -- --ignored --nocapture
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: spotirust-windows-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum spotirust.exe > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" spotirust.exe SHA256SUMS --title "SpotiRust $GITHUB_REF_NAME" --generate-notes
