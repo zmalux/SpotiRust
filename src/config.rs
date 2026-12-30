@@ -25,6 +25,10 @@ pub struct Config {
     pub substitute: bool,
     /// No fim da fila, continua com músicas parecidas.
     pub autoplay: bool,
+    /// Toca o Spotify pelo Soloist, o player oficial sem janela.
+    pub soloist: bool,
+    /// Mostra o clipe no painel da música quando houver.
+    pub clips: bool,
     /// Quando o Spotify recusou o áudio pela última vez, em segundos desde 1970.
     pub refused_at: u64,
     pub plugins: BTreeMap<String, bool>,
@@ -44,6 +48,8 @@ impl Default for Config {
             normalisation: true,
             substitute: true,
             autoplay: true,
+            soloist: false,
+            clips: true,
             refused_at: 0,
             plugins: BTreeMap::new(),
             bookmarks: vec![],

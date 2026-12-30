@@ -150,7 +150,7 @@ async fn install(home: &Path) -> Result<PathBuf> {
 }
 
 /// O `tar` do Windows 10 e 11 abre zip, o que dispensa mais uma biblioteca no app.
-async fn unzip(file: &Path, dir: &Path) -> Result<()> {
+pub async fn unzip(file: &Path, dir: &Path) -> Result<()> {
     let sys = std::env::var_os("SystemRoot").map(|r| Path::new(&r).join("System32").join("tar.exe"));
     let mut cmd = tokio::process::Command::new(sys.unwrap_or_else(|| "tar".into()));
     cmd.arg("-xf").arg(file).arg("-C").arg(dir).stdin(std::process::Stdio::null());

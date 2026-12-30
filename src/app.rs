@@ -3,7 +3,7 @@
 
 use crate::{
     api::{Api, More, RemoteCmd},
-    clip,
+    clip, discord, soloist,
     config::{Bookmark, Config},
     demo, engine,
     ext::{self, Source},
@@ -201,6 +201,14 @@ pub enum Cmd {
     SetNormalisation(bool),
     SetSubstitute(bool),
     SetAutoplay(bool),
+    SetClips(bool),
+    /// O painel da música apareceu ou sumiu.
+    Panel(bool),
+    /// Liga ou desliga o player oficial.
+    SetSoloist(bool),
+    SoloistKey(String),
+    SoloistForget,
+    DiscordId(String),
     /// Rádio da faixa atual.
     Radio,
     /// Coluna: 1 título, 2 álbum, 3 duração.
@@ -217,6 +225,10 @@ pub enum Cmd {
     Connected(u64, Result<engine::Local>),
     Engine(u64, engine::Event),
     Ext(engine::Event),
+    Solo(u64, engine::Event),
+    SoloStatus(u64, soloist::Status),
+    SoloKeySaved(Result<()>),
+    Discord(discord::Status),
     ExtReady(String, Result<AudioRef>),
     Loaded(u64, Result<PageData>),
     More(u64, Vec<TrackRef>),
@@ -251,7 +263,11 @@ pub enum UiMsg {
     Plugins(Vec<(&'static plugins::Info, bool)>),
     Themes(Vec<(String, Palette)>, String),
     Theme(Palette),
-    Settings { bitrate: u16, normalisation: bool, substitute: bool, autoplay: bool },
+    Settings { bitrate: u16, normalisation: bool, substitute: bool, autoplay: bool, clips: bool },
+    /// Player oficial: ligado, com chave guardada e a situação em texto.
+    Soloist { on: bool, key: bool, text: String },
+    /// Atividade no Discord: há um ID guardado e a situação em texto.
+    Discord { id: bool, text: String },
     Rows(Vec<TrackRef>, i32),
     Stats(String),
     UpNext(Option<TrackRef>),
@@ -296,6 +312,11 @@ pub struct App {
     local: Option<engine::Local>,
     /// Muda a cada conexão, para descartar eventos de um player antigo.
     local_gen: u64,
+    /// Player oficial do Spotify, quando a pessoa o liga.
+    solo: Option<soloist::Player>,
+    solo_gen: u64,
+    solo_status: soloist::Status,
+    solo_busy: bool,
     ext: Option<ext::Player>,
     ext_job: u64,
     /// Áudio externo da faixa atual e da próxima.
@@ -353,6 +374,13 @@ pub struct App {
     clip_gen: u64,
     /// Faixa de outro serviço tocando com o áudio do clipe, e o vídeo dela.
     clip_id: Option<(String, String)>,
+    /// Vídeo achado para a faixa, ainda sem trocar o som.
+    clip_found: Option<(String, String)>,
+    /// O que está sendo mostrado ou procurado: faixa e se é a página inteira.
+    clip_for: Option<(String, bool)>,
+    panel: bool,
+    song_tx: watch::Sender<Option<discord::Song>>,
+    discord_task: Option<tokio::task::JoinHandle<()>>,
     wnp_tx: watch::Sender<wnp::Status>,
     wnp_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -381,6 +409,11 @@ impl App {
             clip: None,
             clip_gen: 0,
             clip_id: None,
+            clip_found: None,
+            clip_for: None,
+            panel: false,
+            song_tx: watch::channel(None).0,
+            discord_task: None,
             api: None,
             dir,
             cfg,
@@ -388,6 +421,10 @@ impl App {
             ui,
             local: None,
             local_gen: 0,
+            solo: None,
+            solo_gen: 0,
+            solo_status: soloist::Status::Off,
+            solo_busy: false,
             ext: None,
             ext_job: 0,
             ext_cache: vec![],
@@ -516,9 +553,43 @@ impl App {
             },
             Cmd::Connected(g, r) => self.connected(g, r),
             // Quando toca uma fonte externa, o que ainda chegar da librespot é velho, e vice-versa.
-            Cmd::Engine(g, e) if g == self.local_gen && !self.on_ext() => self.engine_event(e),
+            Cmd::Engine(g, e) if g == self.local_gen && !self.on_ext() && !self.on_solo() => self.engine_event(e),
             Cmd::Ext(e) if self.on_ext() => self.engine_event(e),
             Cmd::Ext(_) => {}
+            Cmd::Solo(g, e) if g == self.solo_gen && !self.on_ext() && matches!(self.output, Output::Local) => self.solo_event(e),
+            Cmd::Solo(..) => {}
+            Cmd::SoloStatus(g, st) if g == self.solo_gen => self.solo_changed(st),
+            Cmd::SoloStatus(..) => {}
+            Cmd::SetSoloist(on) => {
+                self.cfg.soloist = on;
+                self.save();
+                self.toggle_solo();
+            }
+            Cmd::SoloistKey(key) => self.solo_key(key),
+            Cmd::SoloKeySaved(r) => {
+                self.solo_busy = false;
+                match r {
+                    Ok(()) => return self.handle(Cmd::SetSoloist(true)),
+                    Err(e) => self.solo_status = soloist::Status::Failed(format!("{e:#}")),
+                }
+                self.send_solo();
+            }
+            Cmd::SoloistForget => {
+                self.cfg.soloist = false;
+                self.save();
+                self.toggle_solo();
+                soloist::forget(&self.dir);
+                self.send_solo();
+            }
+            Cmd::DiscordId(id) => {
+                if id.trim().is_empty() {
+                    discord::forget(&self.dir);
+                } else if let Err(e) = discord::save_id(&self.dir, &id) {
+                    return self.toast(format!("Não guardei: {e:#}."));
+                }
+                self.toggle_discord();
+            }
+            Cmd::Discord(st) => self.send_discord(st),
             Cmd::ExtReady(uri, r) => self.ext_ready(uri, r),
             Cmd::Engine(..) => {}
 
@@ -717,12 +788,24 @@ impl App {
                 self.send_settings();
                 self.top_up();
             }
+            Cmd::SetClips(on) => {
+                self.cfg.clips = on;
+                self.save();
+                self.send_settings();
+                self.sync_clip();
+            }
+            Cmd::Panel(on) => {
+                self.panel = on;
+                self.sync_clip();
+            }
             Cmd::Radio => self.start_radio(),
             Cmd::Related(uri, r) => self.related(uri, r),
             Cmd::ClipFound(uri, r) => self.clip_found(uri, r),
             Cmd::ClipFailed(g, e) if g == self.clip_gen => {
                 self.clip = None;
-                self.send(UiMsg::VideoStatus(format!("O vídeo não abriu: {e}")));
+                // No painel a capa já serve de aviso.
+                let text = if self.page == Page::Video { format!("O vídeo não abriu: {e}") } else { String::new() };
+                self.send(UiMsg::VideoStatus(text));
             }
             Cmd::ClipFailed(..) => {}
             Cmd::Sort(col) => self.sort_by(col),
@@ -760,7 +843,9 @@ impl App {
                 self.spawn_api(|api| async move { Ok(Some(Cmd::Devices(api.devices().await))) });
             }
             Cmd::Devices(r) => match r {
-                Ok(d) => {
+                Ok(mut d) => {
+                    // O player oficial é este computador, não outro aparelho.
+                    d.retain(|d| self.solo.is_none() || d.name != soloist::NAME);
                     let current = match &self.output {
                         Output::Remote(id) => id.clone(),
                         _ => String::new(),
@@ -802,6 +887,13 @@ impl App {
         self.send_plugins();
         self.send_settings();
         self.toggle_wnp();
+        if !self.is_demo() {
+            self.toggle_solo();
+            self.toggle_discord();
+        } else {
+            self.send_solo();
+            self.send_discord(discord::Status::Off);
+        }
         if self.is_demo() {
             self.playlists = demo::playlists();
             self.send(UiMsg::Account("Demonstração".into()));
@@ -850,6 +942,13 @@ impl App {
             return;
         }
         self.local = None;
+        self.solo = None;
+        self.solo_gen += 1;
+        self.solo_status = soloist::Status::Off;
+        self.cfg.soloist = false;
+        self.save();
+        soloist::forget(&self.dir);
+        self.send_solo();
         self.ext = None;
         self.ext_cache.clear();
         self.local_gen += 1;
@@ -907,7 +1006,10 @@ impl App {
                 }
                 // A pessoa pediu para tocar enquanto a conexão abria.
                 if self.playing && matches!(self.output, Output::Local) {
-                    self.load_current(self.pos_ms);
+                    // O player oficial não depende desta conexão e pode já estar tocando.
+                    if !self.on_solo() || !self.loaded {
+                        self.load_current(self.pos_ms);
+                    }
                 }
             }
             Err(e) => {
@@ -933,6 +1035,9 @@ impl App {
     fn audio_changed(&mut self) {
         self.save();
         self.send_settings();
+        if self.solo.is_some() {
+            self.toggle_solo();
+        }
         if self.local.is_some() {
             self.pos_ms = self.position();
             self.pos_at = Instant::now();
@@ -1211,18 +1316,27 @@ impl App {
 
     /// A faixa vem de fora do Spotify, por origem ou por recusa.
     fn opens_outside(&self, t: &Track) -> bool {
-        Source::of(&t.uri) != Source::Spotify || self.clip_of(&t.uri).is_some() || (self.cfg.substitute && (self.key_refused || t.uri == self.failed_uri))
+        Source::of(&t.uri) != Source::Spotify || self.clip_of(&t.uri).is_some() || (self.cfg.substitute && ((self.key_refused && !self.on_solo()) || t.uri == self.failed_uri))
     }
 
     fn clip_of(&self, uri: &str) -> Option<&str> {
         self.clip_id.as_ref().filter(|(u, _)| u == uri).map(|(_, id)| id.as_str())
     }
 
+    /// O Spotify sai pelo player oficial. Enquanto falta parear, vale o caminho antigo.
+    fn on_solo(&self) -> bool {
+        self.solo.is_some() && matches!(self.solo_status, soloist::Status::Preparing | soloist::Status::Ready)
+    }
+
     /// Player que está com a faixa atual: `play`, `pause`, `seek`.
-    fn on_player(&self, spotify: impl Fn(&engine::Local), external: impl Fn(&ext::Player)) {
+    fn on_player(&self, spotify: impl Fn(&engine::Local), official: impl Fn(&soloist::Player), external: impl Fn(&ext::Player)) {
         if self.on_ext() {
             if let Some(e) = &self.ext {
                 external(e);
+            }
+        } else if self.on_solo() {
+            if let Some(s) = &self.solo {
+                official(s);
             }
         } else if let Some(l) = &self.local {
             spotify(l);
@@ -1232,6 +1346,9 @@ impl App {
     fn load_ext(&mut self, t: &TrackRef, pos: u32) {
         if let Some(l) = &self.local {
             l.stop();
+        }
+        if let Some(s) = &self.solo {
+            s.stop();
         }
         self.ext_job += 1;
         self.awaiting_id = true;
@@ -1382,7 +1499,7 @@ impl App {
         self.set_position(0);
         match &self.output {
             Output::Local => {
-                self.on_player(|l| l.stop(), |e| e.stop());
+                self.on_player(|l| l.stop(), |s| s.stop(), |e| e.stop());
             }
             Output::Remote(_) => self.remote(RemoteCmd::Pause),
             Output::Demo => {}
@@ -1416,6 +1533,18 @@ impl App {
                 self.toast("Músicas de fora do Spotify só tocam neste computador. Troque em Configurações.");
             }
             Output::Local if self.on_ext() => self.load_ext(&t, pos),
+            Output::Local if self.on_solo() => {
+                if let Some(e) = &self.ext {
+                    e.stop();
+                }
+                if let Some(l) = &self.local {
+                    l.stop();
+                }
+                self.awaiting_id = true;
+                if let Some(s) = &self.solo {
+                    s.load(&t.uri, pos);
+                }
+            }
             Output::Local => match &self.local {
                 Some(l) if !l.is_dead() => {
                     if let Some(e) = &self.ext {
@@ -1447,7 +1576,7 @@ impl App {
 
     fn send_settings(&self) {
         let c = &self.cfg;
-        self.send(UiMsg::Settings { bitrate: c.bitrate, normalisation: c.normalisation, substitute: c.substitute, autoplay: c.autoplay });
+        self.send(UiMsg::Settings { bitrate: c.bitrate, normalisation: c.normalisation, substitute: c.substitute, autoplay: c.autoplay, clips: c.clips });
     }
 
     // Rádio
@@ -1523,59 +1652,200 @@ impl App {
 
     // Videoclipe
 
-    /// Liga ou desliga a imagem conforme a página aberta e a faixa atual.
+    /// Liga ou desliga a imagem conforme a página aberta, o painel e a faixa atual. No painel
+    /// o vídeo é pequeno e mudo; na página ele é grande e o som passa a ser o dele.
     fn sync_clip(&mut self) {
-        self.clip = None;
-        self.clip_gen += 1;
-        if self.page != Page::Video {
-            return;
-        }
-        let Some(t) = self.queue.current().cloned() else {
-            return self.send(UiMsg::VideoStatus("Toque uma música para ver o clipe.".into()));
-        };
+        let full = self.page == Page::Video;
         #[cfg(debug_assertions)]
         let file = std::env::var("SPOTIRUST_CLIP").ok().filter(|_| self.is_demo()).map(|f| format!("file:{f}"));
         #[cfg(not(debug_assertions))]
-        let file = None;
-        if file.is_none() && !matches!(self.output, Output::Local) {
-            return self.send(UiMsg::VideoStatus("O clipe só abre com a música tocando neste computador.".into()));
-        }
-        self.send(UiMsg::VideoStatus("Procurando o clipe…".into()));
-        let id = file.or_else(|| t.uri.strip_prefix("youtube:").or(self.clip_of(&t.uri)).map(String::from));
-        if let Some(id) = id {
-            let (g, tx, ui) = (self.clip_gen, self.tx.clone(), self.ui.clone());
-            let show = move |f| ui(UiMsg::Frame(f));
-            self.clip = Some(clip::play(id, self.clock.clone(), show, move |e| drop(tx.send(Cmd::ClipFailed(g, e)))));
+        let file: Option<String> = None;
+        let here = file.is_some() || matches!(self.output, Output::Local);
+        let shown = full || (here && self.cfg.clips && self.panel);
+        let t = self.queue.current().cloned().filter(|_| shown);
+        let wanted = t.as_ref().map(|t| (t.uri.clone(), full));
+        // Trocar de página não recomeça o vídeo do painel.
+        if wanted.is_some() && wanted == self.clip_for {
             return;
         }
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let r = crate::web::yt_clip(&t).await;
-            let _ = tx.send(Cmd::ClipFound(t.uri.clone(), r));
-        });
+        self.clip = None;
+        self.clip_gen += 1;
+        self.clip_for = wanted;
+        let status = |s: &str| UiMsg::VideoStatus(if full { s.into() } else { String::new() });
+        let Some(t) = t else { return self.send(status("Toque uma música para ver o clipe.")) };
+        if !here {
+            return self.send(status("O clipe só abre com a música tocando neste computador."));
+        }
+        self.send(status("Procurando o clipe…"));
+        let own = file.or_else(|| t.uri.strip_prefix("youtube:").or(self.clip_of(&t.uri)).map(String::from));
+        let found = self.clip_found.as_ref().filter(|(u, _)| *u == t.uri).map(|(_, id)| id.clone());
+        match (own, found) {
+            (Some(id), _) => self.show_clip(id, full),
+            (None, Some(id)) => self.clip_found(t.uri.clone(), Ok(id)),
+            _ => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let r = crate::web::yt_clip(&t).await;
+                    let _ = tx.send(Cmd::ClipFound(t.uri.clone(), r));
+                });
+            }
+        }
+    }
+
+    fn show_clip(&mut self, id: String, full: bool) {
+        self.clip_gen += 1;
+        let (g, tx, ui) = (self.clip_gen, self.tx.clone(), self.ui.clone());
+        let show = move |f| ui(UiMsg::Frame(f));
+        let side = if full { 720 } else { 360 };
+        self.clip = Some(clip::play(id, side, self.clock.clone(), show, move |e| drop(tx.send(Cmd::ClipFailed(g, e)))));
     }
 
     fn clip_found(&mut self, uri: String, r: Result<String>) {
-        if self.page != Page::Video || self.queue.current().is_none_or(|t| t.uri != uri) {
-            return;
-        }
+        let Some((_, full)) = self.clip_for.clone().filter(|(u, _)| *u == uri) else { return };
         match r {
             Ok(id) => {
-                // O clipe pode ter outra edição, então o som passa a ser o dele.
-                let pos = self.position();
-                self.clip_id = Some((uri.clone(), id));
-                self.ext_cache.retain(|(u, _)| *u != uri);
-                self.ext_fetching = None;
-                if self.playing {
-                    self.load_current(pos);
-                } else {
-                    self.loaded = false;
-                    self.set_position(pos);
+                self.clip_found = Some((uri.clone(), id.clone()));
+                if full {
+                    // O clipe pode ter outra edição, então o som passa a ser o dele.
+                    let pos = self.position();
+                    self.clip_id = Some((uri.clone(), id.clone()));
+                    self.ext_cache.retain(|(u, _)| *u != uri);
+                    self.ext_fetching = None;
+                    if self.playing {
+                        self.load_current(pos);
+                    } else {
+                        self.loaded = false;
+                        self.set_position(pos);
+                    }
                 }
-                self.sync_clip();
+                self.show_clip(id, full);
             }
-            Err(e) => self.send(UiMsg::VideoStatus(format!("{e:#}"))),
+            Err(e) if full => self.send(UiMsg::VideoStatus(format!("{e:#}"))),
+            Err(e) => log::info!("clipe: {e:#}"),
         }
+    }
+
+    // Player oficial e Discord
+
+    fn toggle_solo(&mut self) {
+        let was = self.on_solo() && !self.on_ext() && self.playing;
+        let pos = self.position();
+        self.solo = None;
+        self.solo_gen += 1;
+        self.solo_status = soloist::Status::Off;
+        if was {
+            self.set_position(pos);
+            self.loaded = false;
+        }
+        if self.cfg.soloist && soloist::supported() {
+            if soloist::has_key(&self.dir) {
+                let g = self.solo_gen;
+                let (a, b) = (self.tx.clone(), self.tx.clone());
+                let p = soloist::Player::start(
+                    self.dir.clone(),
+                    self.cfg.normalisation,
+                    move |s| drop(a.send(Cmd::SoloStatus(g, s))),
+                    move |e| drop(b.send(Cmd::Solo(g, e))),
+                );
+                self.solo = Some(p);
+                self.solo_status = soloist::Status::Preparing;
+            } else {
+                self.solo_status = soloist::Status::NeedsKey;
+            }
+        }
+        if was {
+            self.load_current(pos);
+        }
+        self.send_solo();
+    }
+
+    fn solo_changed(&mut self, st: soloist::Status) {
+        let before = self.on_solo();
+        let first = st == soloist::Status::Ready && self.solo_status != st;
+        self.solo_status = st;
+        if first {
+            // Uma falha antiga não deve mandar para o YouTube o que agora toca pelo Spotify.
+            self.failed_uri.clear();
+            if let Some(s) = &self.solo {
+                s.volume(self.cfg.volume);
+            }
+        }
+        // Perdeu o player oficial antes de a música começar: segue pelo caminho antigo.
+        if before && !self.on_solo() && self.playing && !self.loaded && matches!(self.output, Output::Local) {
+            self.load_current(self.pos_ms);
+        }
+        self.send_solo();
+    }
+
+    fn solo_event(&mut self, e: engine::Event) {
+        if e == engine::Event::Died {
+            // Ele reabre sozinho; a música volta de onde parou no próximo play.
+            self.pos_ms = self.position();
+            self.pos_at = Instant::now();
+            self.loaded = false;
+            if self.playing {
+                self.load_current(self.pos_ms);
+            }
+            return;
+        }
+        if self.on_solo() {
+            self.engine_event(e);
+        }
+    }
+
+    fn solo_key(&mut self, key: String) {
+        if self.solo_busy || self.is_demo() {
+            return;
+        }
+        self.solo_busy = true;
+        // O arquivo de dados não pode estar em uso durante a troca da chave.
+        self.solo = None;
+        self.solo_gen += 1;
+        self.solo_status = soloist::Status::Preparing;
+        self.send_solo();
+        let (home, tx) = (self.dir.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let r = soloist::save_key(&home, &key).await;
+            let _ = tx.send(Cmd::SoloKeySaved(r));
+        });
+    }
+
+    fn send_solo(&self) {
+        use soloist::Status::*;
+        let text = match &self.solo_status {
+            _ if !soloist::supported() => "O Spotify não oferece este player para o seu sistema.".into(),
+            Off => "Desligado.".into(),
+            NeedsKey => "Falta a sua chave. Crie no site do Spotify e cole abaixo.".into(),
+            Preparing => "Preparando o player do Spotify…".into(),
+            Pairing => format!("Falta parear, só desta vez: abra o app oficial do Spotify na mesma rede, toque algo e escolha o aparelho “{}”.", soloist::NAME),
+            Ready => "Ligado. As músicas do Spotify tocam pelo player oficial.".into(),
+            Failed(e) => format!("Não funcionou: {e}."),
+        };
+        self.send(UiMsg::Soloist { on: self.cfg.soloist, key: soloist::has_key(&self.dir), text });
+    }
+
+    fn toggle_discord(&mut self) {
+        if let Some(t) = self.discord_task.take() {
+            t.abort();
+        }
+        match discord::load_id(&self.dir) {
+            Some(id) => {
+                let (rx, tx) = (self.song_tx.subscribe(), self.tx.clone());
+                self.discord_task = Some(tokio::spawn(discord::run(id, rx, move |s| drop(tx.send(Cmd::Discord(s))))));
+                self.publish();
+            }
+            None => self.send_discord(discord::Status::Off),
+        }
+    }
+
+    fn send_discord(&self, st: discord::Status) {
+        let text = match st {
+            discord::Status::Off => "Desligado. Cole o Application ID do seu app do Discord para ligar.",
+            discord::Status::Waiting => "Esperando o Discord abrir neste computador.",
+            discord::Status::On => "Ligado. O Discord mostra a música que está tocando.",
+            discord::Status::BadId => "O Discord não reconhece este ID. Confira e cole de novo.",
+        };
+        self.send(UiMsg::Discord { id: st != discord::Status::Off, text: text.into() });
     }
 
     fn track_changed(&mut self) {
@@ -1656,16 +1926,16 @@ impl App {
         let pos = self.position();
         self.set_position(pos);
         self.playing = !self.playing;
-        let dead = matches!(self.output, Output::Local) && !self.on_ext() && self.local.as_ref().is_none_or(|l| l.is_dead());
+        let dead = matches!(self.output, Output::Local) && !self.on_ext() && !self.on_solo() && self.local.as_ref().is_none_or(|l| l.is_dead());
         if self.playing && (!self.loaded || dead) {
             self.load_current(pos);
         } else {
             match &self.output {
                 Output::Local => {
                     if self.playing {
-                        self.on_player(|l| l.play(), |e| e.play());
+                        self.on_player(|l| l.play(), |s| s.play(), |e| e.play());
                     } else {
-                        self.on_player(|l| l.pause(), |e| e.pause());
+                        self.on_player(|l| l.pause(), |s| s.pause(), |e| e.pause());
                     }
                 }
                 Output::Remote(_) => self.remote(if self.playing { RemoteCmd::Resume } else { RemoteCmd::Pause }),
@@ -1682,7 +1952,7 @@ impl App {
         match &self.output {
             Output::Local => {
                 if self.loaded {
-                    self.on_player(|l| l.seek(ms), |e| e.seek(ms));
+                    self.on_player(|l| l.seek(ms), |s| s.seek(ms), |e| e.seek(ms));
                 }
             }
             Output::Remote(_) => self.remote(RemoteCmd::Seek(ms)),
@@ -1696,6 +1966,9 @@ impl App {
         self.cfg.volume = v.clamp(0.0, 1.0);
         if let Some(l) = &self.local {
             l.volume(self.cfg.volume);
+        }
+        if let Some(s) = &self.solo {
+            s.volume(self.cfg.volume);
         }
         if let Some(e) = &self.ext {
             e.volume(self.cfg.volume);
@@ -1742,6 +2015,7 @@ impl App {
             PreloadNext => {
                 let next = self.queue.upcoming(1);
                 if let (Some(l), Some(t)) = (&self.local, next.first())
+                    && !self.on_solo()
                     && self.queue.repeat != Repeat::One
                     && self.skip_reason(t).is_none()
                     && Source::of(&t.uri) == Source::Spotify
@@ -1850,7 +2124,7 @@ impl App {
         }
         let (pos, was) = (self.position(), self.playing);
         match &self.output {
-            Output::Local => self.on_player(|l| l.stop(), |e| e.stop()),
+            Output::Local => self.on_player(|l| l.stop(), |s| s.stop(), |e| e.stop()),
             Output::Remote(old) if *old != id && was => self.remote(RemoteCmd::Pause),
             _ => {}
         }
@@ -1862,6 +2136,8 @@ impl App {
         if was {
             self.load_current(pos);
         }
+        self.clip_for = None;
+        self.sync_clip();
         self.handle(Cmd::RefreshDevices);
     }
 
@@ -2060,6 +2336,29 @@ impl App {
     }
 
     fn publish(&self) {
+        if self.discord_task.is_some() {
+            let now = self.queue.current().filter(|_| self.playing && self.loaded).map(|t| {
+                let start = unix_ms().saturating_sub(self.position() as u64);
+                discord::Song {
+                    title: t.name.clone(),
+                    artist: t.artist_line(),
+                    album: t.album.clone(),
+                    cover: t.cover_large.clone(),
+                    start,
+                    end: start + t.duration_ms as u64,
+                }
+            });
+            self.song_tx.send_if_modified(|old| {
+                let same = match (&*old, &now) {
+                    (Some(a), Some(b)) => a.same(b),
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                if !same {
+                    *old = now;
+                }
+                !same
+            });
+        }
         if self.wnp_task.is_none() {
             return;
         }
@@ -2090,6 +2389,10 @@ impl App {
             changed
         });
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Pela hora local do computador.
@@ -2522,6 +2825,75 @@ mod tests {
         assert_eq!(r.app.clip_of(&uri), Some("AAAAAAAAAAA"));
         r.app.handle(Cmd::Next);
         assert!(r.app.clip_id.is_none());
+    }
+
+    /// `SPOTIRUST_SONGS="artista|título|ms;…"` diz quais músicas procurar.
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_clips_of_songs() {
+        let list = std::env::var("SPOTIRUST_SONGS").unwrap_or("Anitta|Envolver|194000".into());
+        for s in list.split(';') {
+            let p: Vec<&str> = s.split('|').collect();
+            let t = Track { name: p[1].into(), artists: vec![ArtistRef { name: p[0].into(), uri: String::new() }], duration_ms: p[2].parse().unwrap(), ..Default::default() };
+            match crate::web::yt_clip(&t).await {
+                Ok(id) => println!("{s}: {id}, imagem: {}", crate::web::yt_video(&id, 360).await.map_or_else(|e| format!("{e:#}"), |_| "ok".into())),
+                Err(e) => println!("{s}: {e:#}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panel_clip_keeps_the_sound() {
+        let mut r = Rig::new("panel");
+        r.app.queue.load(vec![demo::track(0), demo::track(1)], Some(0));
+        r.app.begin(0);
+        let uri = r.current();
+        r.app.clip_for = Some((uri.clone(), false));
+        r.app.handle(Cmd::ClipFound("spotify:track:velha".into(), Ok("BBBBBBBBBBB".into())));
+        assert!(r.app.clip.is_none(), "achado de outra música");
+        r.app.handle(Cmd::ClipFound(uri.clone(), Ok("AAAAAAAAAAA".into())));
+        assert!(r.app.clip.is_some() && r.app.clip_of(&uri).is_none());
+        // Abrir a página aproveita o achado e só então troca o som.
+        r.app.output = Output::Local;
+        r.app.playing = false;
+        r.app.page = Page::Video;
+        r.app.sync_clip();
+        assert_eq!(r.app.clip_of(&uri), Some("AAAAAAAAAAA"));
+    }
+
+    #[tokio::test]
+    async fn discord_gets_the_song_from_any_source() {
+        let mut r = Rig::new("presence");
+        r.app.discord_task = Some(tokio::spawn(async {}));
+        for uri in ["spotify:track:a", "youtube:AAAAAAAAAAA", "soundcloud:1"] {
+            let t = Track { uri: uri.into(), name: uri.into(), artists: vec![ArtistRef { name: "Ana".into(), uri: String::new() }], cover_large: "https://i/c.jpg".into(), duration_ms: 60_000, ..Default::default() };
+            r.app.queue.load(vec![Arc::new(t)], Some(0));
+            r.app.begin(0);
+            let s = r.app.song_tx.borrow().clone().unwrap();
+            assert_eq!((s.title.as_str(), s.artist.as_str(), s.cover.as_str(), s.end - s.start), (uri, "Ana", "https://i/c.jpg", 60_000));
+        }
+        r.app.handle(Cmd::Toggle);
+        assert!(r.app.song_tx.borrow().is_none(), "pausada, some do perfil");
+    }
+
+    #[tokio::test]
+    async fn the_official_player_comes_before_youtube() {
+        let mut r = Rig::new("solo");
+        r.app.key_refused = true;
+        r.app.solo = Some(soloist::Player::start(r.dir.clone(), true, |_| {}, |_| {}));
+        for (st, outside) in [
+            (soloist::Status::Ready, false),
+            (soloist::Status::Preparing, false),
+            (soloist::Status::Pairing, true),
+            (soloist::Status::Failed("x".into()), true),
+        ] {
+            r.app.solo_status = st;
+            assert_eq!(r.app.opens_outside(&demo::track(0)), outside);
+        }
+        r.app.solo_status = soloist::Status::Ready;
+        r.app.failed_uri = demo::track(0).uri.clone();
+        assert!(r.app.opens_outside(&demo::track(0)), "a que falhou ainda tenta o YouTube");
+        assert!(r.app.opens_outside(&outside("a")));
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ pub fn harden() {
 /// Só links https dos serviços conhecidos e sem caractere que um shell interprete.
 /// Parte destes endereços vem de respostas da internet.
 pub fn safe_url(url: &str) -> bool {
-    const HOSTS: [&str; 5] = ["open.spotify.com", "youtube.com", "www.youtube.com", "music.youtube.com", "soundcloud.com"];
+    const HOSTS: [&str; 7] = ["developer.spotify.com", "discord.com", "open.spotify.com", "youtube.com", "www.youtube.com", "music.youtube.com", "soundcloud.com"];
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let host = rest.split('/').next().unwrap_or_default();
     HOSTS.contains(&host) && url.len() < 2048 && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/:?=%".contains(&b))
@@ -46,6 +46,22 @@ pub fn unseal(data: &[u8]) -> Result<Vec<u8>> {
     Ok(data.to_vec())
 }
 
+/// Prende um processo filho a este: se o app cair, o Windows encerra o filho junto.
+pub struct Job {
+    #[cfg(windows)]
+    _handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl Job {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub fn holding(child: &tokio::process::Child) -> Job {
+        Job {
+            #[cfg(windows)]
+            _handle: child.raw_handle().and_then(|h| sys::job(h).inspect_err(|e| log::warn!("processo filho: {e}")).ok()),
+        }
+    }
+}
+
 /// Tenta criar memória executável, como um shellcode faria.
 #[cfg(all(test, windows))]
 pub fn blocks_new_code() -> bool {
@@ -76,6 +92,9 @@ mod sys {
         fn SetProcessMitigationPolicy(policy: i32, buffer: *const u32, len: usize) -> i32;
         fn HeapSetInformation(heap: *mut c_void, class: i32, info: *const c_void, len: usize) -> i32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     }
     #[link(name = "crypt32")]
     unsafe extern "system" {
@@ -111,6 +130,41 @@ mod sys {
                     log::warn!("proteção de {name}: {}", Error::last_os_error());
                 }
             }
+        }
+    }
+
+    /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION; só as opções são usadas.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        times: [i64; 2],
+        flags: u32,
+        sizes: [usize; 2],
+        processes: u32,
+        affinity: usize,
+        classes: [u32; 2],
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    pub fn job(process: *mut c_void) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        const EXTENDED: i32 = 9;
+        const KILL_ON_CLOSE: u32 = 0x2000;
+        let limits = Limits { flags: KILL_ON_CLOSE, ..Default::default() };
+        // SAFETY: o tamanho informado é o da estrutura, e o dono do handle passa a ser `job`.
+        unsafe {
+            let h = CreateJobObjectW(null_mut(), null_mut());
+            if h.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(h);
+            if SetInformationJobObject(job.as_raw_handle(), EXTENDED, (&raw const limits).cast(), size_of::<Limits>() as u32) == 0
+                || AssignProcessToJobObject(job.as_raw_handle(), process) == 0
+            {
+                return Err(Error::last_os_error());
+            }
+            Ok(job)
         }
     }
 

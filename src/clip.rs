@@ -64,14 +64,14 @@ impl Drop for Clip {
     }
 }
 
-pub fn play(id: String, clock: Arc<Clock>, show: impl Fn(Frame) + Send + 'static, fail: impl FnOnce(String) + Send + 'static) -> Clip {
+pub fn play(id: String, side: u64, clock: Arc<Clock>, show: impl Fn(Frame) + Send + 'static, fail: impl FnOnce(String) + Send + 'static) -> Clip {
     let stop = Arc::new(AtomicBool::new(false));
     let clip = Clip(stop.clone());
     let rt = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("videoclipe".into())
         .spawn(move || {
-            let r = open(&rt, &id).and_then(|(v, head)| run(&rt, Arc::new(v), &head, &clock, &stop, show));
+            let r = open(&rt, &id, side).and_then(|(v, head)| run(&rt, Arc::new(v), &head, &clock, &stop, show));
             if let Err(e) = r
                 && !stop.load(Ordering::Relaxed)
             {
@@ -83,7 +83,7 @@ pub fn play(id: String, clock: Arc<Clock>, show: impl Fn(Frame) + Send + 'static
     clip
 }
 
-fn open(rt: &tokio::runtime::Handle, id: &str) -> Result<(Origin, Head)> {
+fn open(rt: &tokio::runtime::Handle, id: &str, side: u64) -> Result<(Origin, Head)> {
     #[cfg(debug_assertions)]
     if let Some(path) = id.strip_prefix("file:") {
         let d = std::fs::read(path)?;
@@ -91,7 +91,7 @@ fn open(rt: &tokio::runtime::Handle, id: &str) -> Result<(Origin, Head)> {
         return Ok((Origin::File(d), head));
     }
     rt.block_on(async {
-        let (v, start) = web::yt_video(id).await?;
+        let (v, start) = web::yt_video(id, side).await?;
         Ok((Origin::Net(v), Head::read(&start)?))
     })
 }
@@ -320,7 +320,7 @@ mod tests {
             clock.set(60_000, true);
             let (tx, rx) = mpsc::channel();
             let (ftx, t0) = (tx.clone(), Instant::now());
-            let clip = play(id.into(), clock.clone(), move |f| { let _ = tx.send(Ok((f.picture.width(), f.picture.height()))); }, move |e| { let _ = ftx.send(Err(e)); });
+            let clip = play(id.into(), 720, clock.clone(), move |f| { let _ = tx.send(Ok((f.picture.width(), f.picture.height()))); }, move |e| { let _ = ftx.send(Err(e)); });
             let first = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
             println!("{id}: {}x{} em {:?}", first.0, first.1, t0.elapsed());
             std::thread::sleep(Duration::from_secs(10));

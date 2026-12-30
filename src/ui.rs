@@ -580,7 +580,17 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             repaint(ui);
             page_tint(ui);
         }
-        UiMsg::Settings { bitrate, normalisation, substitute, autoplay } => {
+        UiMsg::Soloist { on, key, text } => {
+            w.set_solo_on(on);
+            w.set_solo_key(key);
+            w.set_solo_text(text.into());
+        }
+        UiMsg::Discord { id, text } => {
+            w.set_discord_on(id);
+            w.set_discord_text(text.into());
+        }
+        UiMsg::Settings { bitrate, normalisation, substitute, autoplay, clips } => {
+            w.set_clips(clips);
             w.set_substitute(substitute);
             w.set_autoplay(autoplay);
             w.set_bitrate(bitrate as i32);
@@ -591,8 +601,8 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_video_frame(Image::default());
         }
         UiMsg::Frame(f) => {
-            // Um quadro pode chegar logo depois de a página fechar.
-            if w.get_view() == "video" {
+            // Um quadro pode chegar logo depois de a página ou o painel fechar.
+            if w.get_view() == "video" || (w.get_clips() && w.get_panel_open()) {
                 w.set_video_status(Default::default());
                 w.set_video_frame(Image::from_rgb8(f.picture.clone()));
             }
@@ -770,6 +780,11 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_set_theme, |n| Cmd::SetTheme(n.into()));
     on!(on_set_bitrate, |b| Cmd::SetBitrate(b as u16));
     on!(on_set_autoplay, |v| Cmd::SetAutoplay(v));
+    on!(on_set_clips, |v| Cmd::SetClips(v));
+    on!(on_panel_changed, |v| Cmd::Panel(v));
+    on!(on_set_soloist, |v| Cmd::SetSoloist(v));
+    on!(on_soloist_key, |k| Cmd::SoloistKey(k.into()));
+    on!(on_discord_id, |id| Cmd::DiscordId(id.into()));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
     on!(on_set_substitute, |v| Cmd::SetSubstitute(v));
     on!(on_sort_by, |c| Cmd::Sort(c));
@@ -845,6 +860,14 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             "queue" => Cmd::Nav(Page::Queue),
             "video" => Cmd::Nav(Page::Video),
             "radio" => Cmd::Radio,
+            "solo-forget" => Cmd::SoloistForget,
+            "solo-page" | "discord-page" => {
+                let url = if a == "solo-page" { crate::soloist::KEY_PAGE } else { "https://discord.com/developers/applications" };
+                match crate::guard::open_url(url) {
+                    Ok(()) => return,
+                    Err(e) => Cmd::Toast(format!("Não abri o navegador: {e}")),
+                }
+            }
             "fetch-themes" => Cmd::FetchThemes,
             "full" => {
                 if let Some(w) = weak.upgrade() {

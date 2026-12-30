@@ -200,10 +200,11 @@ impl Video {
 }
 
 /// O vídeo e o começo do arquivo dele, até o fim do índice.
-pub async fn yt_video(id: &str) -> Result<(Video, Vec<u8>)> {
+/// `side` é o maior lado menor aceito: 360 para o painel, 720 para a página.
+pub async fn yt_video(id: &str, side: u64) -> Result<(Video, Vec<u8>)> {
     with_visitor(|| true, || async {
         let v = yt_player(id).await?;
-        let f = picture(&v["streamingData"]["adaptiveFormats"]).context("este vídeo não tem imagem em H.264")?;
+        let f = picture(&v["streamingData"]["adaptiveFormats"], side).context("este vídeo não tem imagem em H.264")?;
         let head = f["indexRange"]["end"].as_str().and_then(|n| n.parse::<u64>().ok()).context("vídeo sem índice")? + 1;
         let v = Video { url: from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])? };
         let start = v.part(0, head).await?;
@@ -212,8 +213,8 @@ pub async fn yt_video(id: &str) -> Result<(Video, Vec<u8>)> {
     .await
 }
 
-/// O melhor H.264 até 720p e 30 quadros.
-fn picture(formats: &Value) -> Option<&Value> {
+/// O melhor H.264 até `max` linhas e 30 quadros.
+fn picture(formats: &Value, max: u64) -> Option<&Value> {
     formats
         .as_array()?
         .iter()
@@ -221,7 +222,7 @@ fn picture(formats: &Value) -> Option<&Value> {
         .filter(|f| f["url"].is_string() && f["indexRange"]["end"].is_string())
         .filter(|f| {
             let side = f["width"].as_u64().unwrap_or(0).min(f["height"].as_u64().unwrap_or(0));
-            (1..=720).contains(&side) && f["fps"].as_u64().unwrap_or(30) <= 30
+            (1..=max).contains(&side) && f["fps"].as_u64().unwrap_or(30) <= 30
         })
         .max_by_key(|f| f["width"].as_u64().unwrap_or(0) * f["height"].as_u64().unwrap_or(0))
 }
@@ -602,9 +603,10 @@ mod tests {
         let f = |mime: &str, w: u32, h: u32, fps: u32| json!({"mimeType": mime, "width": w, "height": h, "fps": fps, "url": "https://x", "indexRange": {"end": "9"}});
         let avc = "video/mp4; codecs=\"avc1.4d401f\"";
         let l = json!([f(avc, 1920, 1080, 25), f(avc, 1280, 720, 50), f(avc, 854, 480, 25), f(avc, 640, 360, 25), f("video/webm; codecs=\"vp9\"", 1280, 720, 25)]);
-        assert_eq!(picture(&l).unwrap()["height"], 480);
-        assert_eq!(picture(&json!([f(avc, 720, 1280, 30)])).unwrap()["height"], 1280);
-        assert!(picture(&json!([{"mimeType": avc}])).is_none());
+        assert_eq!(picture(&l, 720).unwrap()["height"], 480);
+        assert_eq!(picture(&l, 360).unwrap()["height"], 360);
+        assert_eq!(picture(&json!([f(avc, 720, 1280, 30)]), 720).unwrap()["height"], 1280);
+        assert!(picture(&json!([{"mimeType": avc}]), 720).is_none());
         let item = |id: &str| json!({"playlistPanelVideoRenderer": {"videoId": id, "title": {"simpleText": "T"}, "longBylineText": {"runs": [{"text": "A"}]}, "lengthText": {"simpleText": "3:01"}}});
         let v = json!({"contents": {"twoColumnWatchNextResults": {"playlist": {"playlist": {"contents": [item("AAAAAAAAAAA"), item("BBBBBBBBBBB")]}}}}});
         let m = mix(&v, "AAAAAAAAAAA");

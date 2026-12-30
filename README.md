@@ -38,7 +38,9 @@ O que mantém o consumo baixo:
 
 - Início, busca, playlists, álbuns, artistas, músicas curtidas e fila.
 - Rádio: o botão de ondas monta uma sequência de músicas parecidas com a atual. Sem ela, quando a fila acaba o app continua com parecidas, e dá para desligar isso em Configurações.
-- Videoclipe dentro do app, na página ou em tela cheia, com a imagem no ritmo do som.
+- Videoclipe no painel da música, na página ou em tela cheia, com a imagem no ritmo do som.
+- Músicas do Spotify pelo [player oficial](#player-oficial-do-spotify), para contas em que o áudio direto é recusado.
+- Atividade no Discord com capa, música, artista e barra de tempo, venha a música de onde vier.
 - Áudio de até 320 kbps, volume igualado entre faixas, aleatório e repetição.
 - Controle de outros aparelhos com o Spotify aberto.
 - Letra sincronizada e tela cheia.
@@ -56,9 +58,23 @@ Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-
 
 ### Videoclipes
 
-O botão de vídeo no player abre o clipe da música atual. Nas do YouTube é o próprio vídeo. Nas do Spotify e do SoundCloud o app procura o clipe pelo título, artista e duração, e o som passa a ser o do clipe até a música acabar.
+Quando a música tem clipe, ele aparece sem som no painel ao lado, no lugar da capa. Dá para desligar em Configurações. O botão de vídeo no player abre o clipe da música atual em tamanho grande. Nas do YouTube é o próprio vídeo. Nas do Spotify e do SoundCloud o app procura o clipe pelo título, artista e duração, e o som passa a ser o do clipe até a música acabar.
 
-O vídeo vem do YouTube em H.264, em até 720p, e é decodificado pelo processador. Só dois trechos de poucos segundos ficam na memória, e tudo é liberado ao sair da página.
+O vídeo vem do YouTube em H.264, em até 720p na página e 360p no painel, e é decodificado pelo processador. Só dois trechos de poucos segundos ficam na memória, e tudo é liberado quando o vídeo sai da tela.
+
+### Player oficial do Spotify
+
+O Spotify não entrega a chave de áudio a players de terceiros em muitas contas, principalmente nas mais novas. Para elas o app usa o [Soloist](https://developer.spotify.com/documentation/soloist), o player sem janela que o próprio Spotify publica para uso pessoal. Precisa de conta Premium.
+
+1. Em Configurações, clique em "Criar minha chave" e gere a chave no site do Spotify.
+2. Cole a chave no campo e clique em "Ligar". O app baixa o Soloist do endereço oficial do Spotify.
+3. Uma única vez, abra o app oficial do Spotify na mesma rede, toque algo e escolha o aparelho "SpotiRust".
+
+A chave é de cada pessoa. Ela vai direto para o Soloist, que a guarda, e não passa pela linha de comando nem por registros. O Soloist roda como processo separado, com memória própria, e fecha junto com o app. Sem ele, as músicas recusadas continuam vindo do YouTube.
+
+### Discord
+
+Crie um aplicativo no [portal do Discord](https://discord.com/developers/applications), copie o "Application ID" e cole em Configurações. O nome dado ao aplicativo é o que aparece depois de "Ouvindo". O ID fica cifrado no computador, e nenhum token é pedido. O próprio Discord informa o ID a quem vê a atividade.
 
 ## Plugins do Spicetify
 
@@ -119,6 +135,8 @@ No Linux, instale antes `libasound2-dev` e `libfontconfig-dev`.
 | `src/app.rs` | Controlador: fila, páginas e comandos. Não conhece a interface |
 | `src/ui.rs`, `ui/*.slint` | Interface |
 | `src/engine.rs` | Login, sessão e áudio do Spotify, pela librespot |
+| `src/soloist.rs` | Player oficial do Spotify, como processo filho |
+| `src/discord.rs` | Atividade no Discord, pelo canal local |
 | `src/api.rs` | Catálogo e biblioteca |
 | `src/web.rs`, `src/stream.rs` | Consultas ao YouTube e ao SoundCloud e áudio que toca enquanto baixa |
 | `src/ext.rs`, `src/tools.rs` | Player dessas fontes e a reserva com o yt-dlp |
@@ -136,7 +154,7 @@ A senha é digitada na página do Spotify e nunca passa pelo app. A credencial d
 Este é um projeto independente, sem vínculo com Spotify, YouTube ou SoundCloud.
 
 - O Spotify não autoriza clientes de terceiros como este. O serviço pode mudar e parar de funcionar, e o uso é por conta de quem usa.
-- Os termos do YouTube proíbem acessar o conteúdo por fora do site e do app, e os do SoundCloud têm restrições parecidas. Essa parte é opcional: sem usar a busca deles e com a troca automática desligada em Configurações, nada é baixado nem contatado.
+- Os termos do YouTube proíbem acessar o conteúdo por fora do site e do app, e os do SoundCloud têm restrições parecidas. Essa parte é opcional: sem usar a busca deles e com a troca automática e o clipe do painel desligados em Configurações, nada é baixado nem contatado.
 - Não há download de músicas nem bloqueio de anúncios.
 
 ## Créditos e licença

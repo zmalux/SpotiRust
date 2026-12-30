@@ -156,6 +156,12 @@ export component AppWindow inherits Window {
     in property <string> sleep;
     in property <bool> substitute;
     in property <bool> autoplay;
+    in property <bool> clips;
+    in property <bool> solo-on;
+    in property <bool> solo-key;
+    in property <string> solo-text;
+    in property <bool> discord-on;
+    in property <string> discord-text;
     in property <image> video-frame;
     in property <string> video-status;
     in-out property <bool> show-now: true;
@@ -222,6 +228,11 @@ export component AppWindow inherits Window {
     callback filter-themes(string);
     callback set-substitute(bool);
     callback set-autoplay(bool);
+    callback set-clips(bool);
+    callback panel-changed(bool);
+    callback set-soloist(bool);
+    callback soloist-key(string);
+    callback discord-id(string);
     callback sort-by(int);
     callback wheel(float);
     callback set-bitrate(int);
@@ -233,7 +244,9 @@ export component AppWindow inherits Window {
 
     property <length> list-row: 56px;
     property <bool> slim: wide < 1000px;
-    property <bool> panel-open: show-now && has-track && wide >= 1180px;
+    out property <bool> panel-open: show-now && has-track && wide >= 1180px;
+    changed panel-open => { root.panel-changed(root.panel-open); }
+    property <bool> panel-clip: view != "video" && video-frame.width > 0;
     property <bool> searching: nav == "search";
     property <bool> home: nav == "home";
     // Rolando uma lista longa, o cabeçalho encolhe e devolve o espaço para ela.
@@ -786,9 +799,45 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: start;
                                     spacing: 12px;
+                                    VerticalLayout { alignment: center; Toggle { label: "Mostrar o clipe no painel da música"; checked: root.clips; toggled(on) => { root.set-clips(on); } } }
+                                    Text { text: "Mostrar o clipe no painel da música, quando houver"; color: Theme.text; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 12px;
                                     VerticalLayout { alignment: center; Toggle { label: "Continuar com músicas parecidas"; checked: root.autoplay; toggled(on) => { root.set-autoplay(on); } } }
                                     Text { text: "Continuar com músicas parecidas quando a fila acabar"; color: Theme.text; vertical-alignment: center; }
                                 }
+                                Rectangle { height: 6px; }
+                                SectionTitle { text: "Player oficial do Spotify"; }
+                                Note { text: "O Soloist é um player do próprio Spotify, para contas Premium. Use se as músicas do Spotify não tocarem direto. A chave é só sua: não mande para ninguém."; }
+                                if root.solo-key: HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; Toggle { label: "Tocar pelo player oficial"; checked: root.solo-on; toggled(on) => { root.set-soloist(on); } } }
+                                    Text { text: "Tocar pelo player oficial"; color: Theme.text; vertical-alignment: center; }
+                                    TextButton { text: "Apagar a chave"; clicked => { root.action("solo-forget"); } }
+                                }
+                                if !root.solo-key: HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    TextButton { text: "Criar minha chave"; clicked => { root.action("solo-page"); } }
+                                    solo-field := Field { width: 280px; height: 34px; secret: true; placeholder: "Cole a chave aqui"; accepted(t) => { root.soloist-key(t); self.text = ""; } cancelled => { keys.focus(); } }
+                                    TextButton { text: "Ligar"; primary: true; enabled: solo-field.text != ""; clicked => { root.soloist-key(solo-field.text); solo-field.text = ""; } }
+                                }
+                                Text { text: root.solo-text; color: Theme.text; wrap: word-wrap; }
+                                Rectangle { height: 6px; }
+                                SectionTitle { text: "Atividade no Discord"; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    TextButton { text: "Criar app no Discord"; clicked => { root.action("discord-page"); } }
+                                    discord-field := Field { width: 280px; height: 34px; secret: true; placeholder: root.discord-on ? "ID guardado. Cole outro para trocar" : "Application ID"; accepted(t) => { root.discord-id(t); self.text = ""; } cancelled => { keys.focus(); } }
+                                    TextButton { text: "Guardar"; primary: true; enabled: discord-field.text != ""; clicked => { root.discord-id(discord-field.text); discord-field.text = ""; } }
+                                    if root.discord-on: TextButton { text: "Desligar"; clicked => { root.discord-id(""); } }
+                                }
+                                Text { text: root.discord-text; color: Theme.text; wrap: word-wrap; }
+                                Note { text: "O ID fica cifrado neste computador. O Discord o informa a quem vê a sua atividade."; }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Atalhos"; }
                                 Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   / ou Ctrl+K: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }
@@ -818,10 +867,10 @@ export component AppWindow inherits Window {
                             IconButton { icon: @image-url("../assets/icons/close.svg"); label: "Fechar painel"; clicked => { root.show-now = false; } }
                         }
                         Rectangle {
-                            height: min(clamp(root.wide * 0.23, 270px, 340px) - 32px, root.tall - 420px);
-                            background: Theme.hover;
-                            Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.action("full"); } }
+                            height: min((clamp(root.wide * 0.23, 270px, 340px) - 32px) * (root.panel-clip ? 0.5625 : 1), root.tall - 420px);
+                            background: root.panel-clip ? black : Theme.hover;
+                            Image { width: 100%; height: 100%; source: root.panel-clip ? root.video-frame : root.now-cover; image-fit: root.panel-clip ? contain : cover; }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.action(root.panel-clip ? "video" : "full"); } }
                         }
                         HorizontalLayout {
                             VerticalLayout {
