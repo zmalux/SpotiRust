@@ -280,7 +280,7 @@ mod tests {
         let id = std::env::var("DISCORD_ID").expect("defina DISCORD_ID");
         let (_song, rx) = watch::channel(None);
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(id, rx, move |s| drop(tx.send(s))));
+        let task = tokio::spawn(run(id, rx, move |s| { let _ = tx.send(s); }));
         assert_eq!(seen.recv().await, Some(Status::Waiting));
         let next = tokio::time::timeout(Duration::from_secs(8), seen.recv()).await.expect("o Discord está aberto?");
         assert_eq!(next, Some(Status::On));

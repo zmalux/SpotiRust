@@ -58,7 +58,7 @@ Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-
 
 ### Videoclipes
 
-Quando a música tem clipe, ele aparece sem som no painel ao lado, no lugar da capa. Dá para desligar em Configurações. O botão de vídeo no player abre o clipe da música atual em tamanho grande. Nas do YouTube é o próprio vídeo. Nas do Spotify e do SoundCloud o app procura o clipe pelo título, artista e duração, e o som passa a ser o do clipe até a música acabar.
+Quando a música tem clipe oficial, ele aparece sem som no painel ao lado, no lugar da capa. Dá para desligar em Configurações. O botão de vídeo no player abre o clipe da música atual em tamanho grande. Nas do YouTube é o próprio vídeo. Nas do Spotify e do SoundCloud o app procura o clipe pelo título, artista e duração, e o som passa a ser o do clipe até a música acabar.
 
 O vídeo vem do YouTube em H.264, em até 720p na página e 360p no painel, e é decodificado pelo processador. Só dois trechos de poucos segundos ficam na memória, e tudo é liberado quando o vídeo sai da tela.
 
@@ -67,7 +67,7 @@ O vídeo vem do YouTube em H.264, em até 720p na página e 360p no painel, e é
 O Spotify não entrega a chave de áudio a players de terceiros em muitas contas, principalmente nas mais novas. Para elas o app usa o [Soloist](https://developer.spotify.com/documentation/soloist), o player sem janela que o próprio Spotify publica para uso pessoal. Precisa de conta Premium.
 
 1. Em Configurações, clique em "Criar minha chave" e gere a chave no site do Spotify.
-2. Cole a chave no campo e clique em "Ligar". O app baixa o Soloist do endereço oficial do Spotify.
+2. Cole a chave no campo e clique em "Ligar". O app baixa o Soloist do endereço oficial do Spotify e, no Windows, só o abre se a assinatura digital for da Spotify AB.
 3. Uma única vez, abra o app oficial do Spotify na mesma rede, toque algo e escolha o aparelho "SpotiRust".
 
 A chave é de cada pessoa. Ela vai direto para o Soloist, que a guarda, e não passa pela linha de comando nem por registros. O Soloist roda como processo separado, com memória própria, e fecha junto com o app. Sem ele, as músicas recusadas continuam vindo do YouTube.

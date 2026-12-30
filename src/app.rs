@@ -1685,7 +1685,7 @@ impl App {
             _ => {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
-                    let r = crate::web::yt_clip(&t).await;
+                    let r = crate::web::yt_clip(&t, !full).await;
                     let _ = tx.send(Cmd::ClipFound(t.uri.clone(), r));
                 });
             }
@@ -2835,7 +2835,7 @@ mod tests {
         for s in list.split(';') {
             let p: Vec<&str> = s.split('|').collect();
             let t = Track { name: p[1].into(), artists: vec![ArtistRef { name: p[0].into(), uri: String::new() }], duration_ms: p[2].parse().unwrap(), ..Default::default() };
-            match crate::web::yt_clip(&t).await {
+            match crate::web::yt_clip(&t, true).await {
                 Ok(id) => println!("{s}: {id}, imagem: {}", crate::web::yt_video(&id, 360).await.map_or_else(|e| format!("{e:#}"), |_| "ok".into())),
                 Err(e) => println!("{s}: {e:#}"),
             }
@@ -2931,6 +2931,6 @@ mod tests {
             println!("{}: {} parecidas, como {:?}", t.uri, l.len(), l.iter().take(3).map(|t| format!("{} ({})", t.name, format_ms(t.duration_ms))).collect::<Vec<_>>());
             assert!(l.len() > 3);
         }
-        println!("clipe: {}", crate::web::yt_clip(&song("spotify:track:x")).await.unwrap());
+        println!("clipe: {}", crate::web::yt_clip(&song("spotify:track:x"), true).await.unwrap());
     }
 }

@@ -46,6 +46,12 @@ pub fn unseal(data: &[u8]) -> Result<Vec<u8>> {
     Ok(data.to_vec())
 }
 
+/// Empresa que assina um executável, se a assinatura for válida e o arquivo não mudou.
+#[cfg(windows)]
+pub fn signer(exe: &std::path::Path) -> Result<String> {
+    sys::signer(exe)
+}
+
 /// Prende um processo filho a este: se o app cair, o Windows encerra o filho junto.
 pub struct Job {
     #[cfg(windows)]
@@ -168,6 +174,97 @@ mod sys {
         }
     }
 
+    #[repr(C)]
+    struct FileInfo {
+        size: u32,
+        path: *const u16,
+        file: *mut c_void,
+        subject: *const c_void,
+    }
+
+    /// WINTRUST_DATA
+    #[repr(C)]
+    struct Trust {
+        size: u32,
+        policy: *mut c_void,
+        sip: *mut c_void,
+        ui: u32,
+        revocation: u32,
+        choice: u32,
+        file: *const FileInfo,
+        action: u32,
+        state: *mut c_void,
+        url: *const u16,
+        flags: u32,
+        context: u32,
+        settings: *mut c_void,
+    }
+
+    /// Início de CRYPT_PROVIDER_CERT; o resto não interessa.
+    #[repr(C)]
+    struct ProviderCert {
+        size: u32,
+        cert: *const c_void,
+    }
+
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WinVerifyTrust(w: *mut c_void, action: *const [u8; 16], data: *mut Trust) -> i32;
+        fn WTHelperProvDataFromStateData(state: *mut c_void) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(data: *mut c_void, i: u32, counter: i32, j: u32) -> *mut c_void;
+        fn WTHelperGetProvCertFromChain(signer: *mut c_void, i: u32) -> *const ProviderCert;
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertGetNameStringW(cert: *const c_void, kind: u32, flags: u32, para: *const c_void, name: *mut u16, len: u32) -> u32;
+    }
+
+    pub fn signer(exe: &std::path::Path) -> Result<String> {
+        use std::os::windows::ffi::OsStrExt;
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2, na ordem dos bytes da memória.
+        const VERIFY: [u8; 16] = [0x6b, 0xc5, 0xaa, 0, 0x44, 0xcd, 0xd0, 0x11, 0x8c, 0xc2, 0, 0xc0, 0x4f, 0xc2, 0x95, 0xee];
+        const NO_WINDOW: *mut c_void = -1isize as *mut c_void;
+        const ORGANIZATION: &std::ffi::CStr = c"2.5.4.10";
+        let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let file = FileInfo { size: size_of::<FileInfo>() as u32, path: path.as_ptr(), file: null_mut(), subject: null_mut() };
+        let mut t = Trust {
+            size: size_of::<Trust>() as u32,
+            policy: null_mut(),
+            sip: null_mut(),
+            ui: 2,
+            revocation: 0,
+            choice: 1,
+            file: &file,
+            action: 1,
+            state: null_mut(),
+            url: null_mut(),
+            flags: 0,
+            context: 0,
+            settings: null_mut(),
+        };
+        // SAFETY: as estruturas vivem até a segunda chamada, que libera o estado da primeira;
+        // o nome é copiado antes disso, e cada ponteiro devolvido é conferido.
+        unsafe {
+            let code = WinVerifyTrust(NO_WINDOW, &VERIFY, &mut t);
+            let mut name = [0u16; 256];
+            let mut n = 0;
+            if code == 0 {
+                let data = WTHelperProvDataFromStateData(t.state);
+                let who = if data.is_null() { null_mut() } else { WTHelperGetProvSignerFromChain(data, 0, 0, 0) };
+                let cert = if who.is_null() { std::ptr::null() } else { WTHelperGetProvCertFromChain(who, 0) };
+                if !cert.is_null() {
+                    n = CertGetNameStringW((*cert).cert, 3, 0, ORGANIZATION.as_ptr().cast(), name.as_mut_ptr(), name.len() as u32);
+                }
+            }
+            t.action = 2;
+            WinVerifyTrust(NO_WINDOW, &VERIFY, &mut t);
+            if code != 0 {
+                bail!("assinatura digital inválida ({code:#x})");
+            }
+            Ok(String::from_utf16_lossy(&name[..(n as usize).saturating_sub(1)]))
+        }
+    }
+
     pub fn open_url(url: &str) -> Result<()> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (verb, url) = (wide("open"), wide(url));
@@ -221,6 +318,14 @@ mod tests {
         ] {
             assert!(!safe_url(bad), "{bad}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn knows_who_signed_a_program() {
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert_eq!(signer(&windows.join("explorer.exe")).unwrap(), "Microsoft Corporation");
+        assert!(signer(&std::env::current_exe().unwrap()).is_err(), "o teste não é assinado");
     }
 
     #[test]

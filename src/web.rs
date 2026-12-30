@@ -227,13 +227,34 @@ fn picture(formats: &Value, max: u64) -> Option<&Value> {
         .max_by_key(|f| f["width"].as_u64().unwrap_or(0) * f["height"].as_u64().unwrap_or(0))
 }
 
-/// O videoclipe de uma faixa de outro serviço.
-pub async fn yt_clip(t: &Track) -> Result<String> {
+/// O videoclipe de uma faixa de outro serviço. Sem `strict`, na falta de um clipe de
+/// verdade serve outro vídeo da mesma música.
+pub async fn yt_clip(t: &Track, strict: bool) -> Result<String> {
     let q = format!("{} {} clipe oficial", t.artist_line().replace(',', ""), t.name);
     let mut list = yt_results(&q).await?;
     // Os canais " - Topic" só têm a capa parada.
     list.retain(|(topic, _)| !topic);
-    best(t, &list).with_context(|| format!("não achei um clipe de “{}”", t.name))
+    pick_clip(t, &list, strict).with_context(|| format!("não achei um clipe de “{}”", t.name))
+}
+
+fn pick_clip(t: &Track, list: &[(bool, Track)], strict: bool) -> Option<String> {
+    let real: Vec<_> = list.iter().filter(|(_, g)| is_clip(t, g)).cloned().collect();
+    // Clipes costumam ter abertura ou cena no fim.
+    pick(t, &real, 90).or_else(|| if strict { None } else { best(t, list) })
+}
+
+/// Do canal de quem canta, ou anunciado como vídeo oficial; nunca letra ou capa parada.
+fn is_clip(t: &Track, g: &Track) -> bool {
+    let title = words(&g.name);
+    let has = |l: &[&str]| title.iter().any(|w| l.contains(&w.as_str()));
+    if has(&["lyric", "lyrics", "letra", "letras", "legendado", "tradução", "audio", "áudio", "visualizer", "visualiser", "visualizador", "teaser", "reaction", "react", "bastidores"]) {
+        return false;
+    }
+    let glue = |s: &str| words(s).concat();
+    let channel = glue(&g.artist_line());
+    let channel = ["vevo", "oficial", "official"].iter().fold(channel.as_str(), |c, end| c.strip_suffix(end).unwrap_or(c));
+    t.artists.iter().any(|a| !a.name.is_empty() && glue(&a.name) == channel)
+        || (has(&["official", "oficial"]) && has(&["video", "vídeo", "clip", "clipe", "videoclip", "videoclipe", "mv"]))
 }
 
 /// Faixas parecidas com um vídeo: o Mix que o YouTube monta para ele.
@@ -338,9 +359,9 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// O quanto um vídeo parece ser a faixa pedida. `None` descarta.
-fn score(want: &Track, got: &Track, official: bool) -> Option<i32> {
+fn score(want: &Track, got: &Track, official: bool, slack: i32) -> Option<i32> {
     let off = want.duration_ms.abs_diff(got.duration_ms) as i32 / 1000;
-    if off > 20 {
+    if off > slack {
         return None;
     }
     let all = words(&format!("{} {}", got.name, got.artist_line()));
@@ -350,7 +371,7 @@ fn score(want: &Track, got: &Track, official: bool) -> Option<i32> {
         return None;
     }
     let artist = want.artists.first().map(|a| words(&a.name)).unwrap_or_default();
-    let mut s = 40 * hit / title.len().max(1) as i32 - 2 * off;
+    let mut s = 40 * hit / title.len().max(1) as i32 - (2 * off).min(40);
     s += if !artist.is_empty() && artist.iter().all(|w| all.contains(w)) { 30 } else { 0 };
     s += if official { 25 } else { 0 };
     // Versões alteradas só servem quando a original também é uma.
@@ -370,9 +391,14 @@ pub async fn yt_match(t: &Track) -> Result<String> {
 }
 
 fn best(t: &Track, list: &[(bool, Track)]) -> Option<String> {
+    pick(t, list, 20)
+}
+
+/// `slack`: diferença de duração aceita, em segundos.
+fn pick(t: &Track, list: &[(bool, Track)], slack: i32) -> Option<String> {
     list.iter()
         .enumerate()
-        .filter_map(|(i, (topic, g))| Some((score(t, g, *topic)? - i as i32, g)))
+        .filter_map(|(i, (topic, g))| Some((score(t, g, *topic, slack)? - i as i32, g)))
         .max_by_key(|(s, _)| *s)
         .and_then(|(_, g)| g.uri.strip_prefix("youtube:").map(String::from))
 }
@@ -561,6 +587,23 @@ mod tests {
         let want = t("On My Own (sped up)", "Darci", 143);
         let list = [(true, t("On My Own", "Darci", 150)), (false, t("On My Own (sped up)", "Darci", 143))];
         assert_eq!(best(&want, &list).unwrap(), "On My Own (sped up)");
+    }
+
+    #[test]
+    fn the_panel_only_takes_real_clips() {
+        let want = t("Poland", "Lil Yachty", 83);
+        let lyric = (false, t("Lil Yachty - Poland (Lyrics)", "Classic Lyrics", 83));
+        let audio = (false, t("Poland (Official Audio)", "Lil Yachty", 83));
+        let fan = (false, t("Lil Yachty - Poland", "Fã", 83));
+        let clip = (false, t("Lil Yachty - Poland (Directed by Cole Bennett)", "LilYachtyVEVO", 120));
+        let label = (false, t("Lil Yachty - Poland (Official Video)", "Gravadora", 95));
+        let list = [lyric.clone(), audio, fan];
+        assert_eq!(pick_clip(&want, &list, true), None);
+        assert!(pick_clip(&want, &list, false).is_some(), "na página, outro vídeo serve");
+        for c in [clip, label] {
+            assert_eq!(pick_clip(&want, &[lyric.clone(), c.clone()], true).as_deref(), c.1.uri.strip_prefix("youtube:"));
+        }
+        assert_eq!(pick_clip(&want, &[(false, t("Lil Yachty - Poland (Official Video)", "Lil Yachty", 400))], true), None);
     }
 
     #[test]

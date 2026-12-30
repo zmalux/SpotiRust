@@ -169,6 +169,7 @@ async fn install(home: &Path) -> Result<PathBuf> {
     std::fs::remove_file(&file)?;
     let exe = tmp.join(EXE);
     ensure!(exe.is_file(), "o pacote veio sem {EXE}");
+    official(&exe)?;
     let ok = tokio::time::timeout(Duration::from_secs(20), hidden(&exe).arg("--version").status()).await.context("não respondeu")??;
     ensure!(ok.success(), "o Soloist não abre neste computador");
     let app = root(home).join("app");
@@ -178,7 +179,26 @@ async fn install(home: &Path) -> Result<PathBuf> {
     Ok(app.join(EXE))
 }
 
+/// Só abre um programa assinado pela Spotify. O endereço oficial por https não protege de
+/// uma troca do arquivo depois de gravado.
+fn official(exe: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let who = guard::signer(exe)?;
+        ensure!(who == "Spotify AB", "o Soloist baixado não é assinado pela Spotify");
+    }
+    #[cfg(not(windows))]
+    let _ = exe;
+    Ok(())
+}
+
 async fn ensure(home: &Path) -> Result<PathBuf> {
+    let exe = current(home).await?;
+    official(&exe)?;
+    Ok(exe)
+}
+
+async fn current(home: &Path) -> Result<PathBuf> {
     match installed(home) {
         Some((exe, age)) if age < RENEW => Ok(exe),
         // Com uma cópia que ainda abre, uma falha no download não impede de tocar.
@@ -243,8 +263,9 @@ async fn launch(home: &Path, normalise: bool) -> Result<Running> {
         let port_file = data(home).join("ws.port");
         let _ = std::fs::remove_file(&port_file);
         let mut child = hidden(&exe)
-            .args(["--device-name", NAME, "--ws", "127.0.0.1:0", "--cache-size", "256", "--volume-normalization"])
-            .arg(if normalise { "auto" } else { "off" })
+            .args(["--device-name", NAME, "--integrator-name", NAME, "--ws", "127.0.0.1:0", "--cache-size", "256", "--volume-normalization"])
+            // "auto" repetiria a escolha anterior, mesmo que fosse desligada.
+            .arg(if normalise { "normal" } else { "off" })
             .arg("--data-dir")
             .arg(data(home))
             .arg("--cache-dir")
