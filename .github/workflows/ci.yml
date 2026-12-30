@@ -34,6 +34,17 @@ jobs:
         with:
           name: spotirust-windows-x64
           path: target/release/spotirust.exe
+      # Uma prévia (v1.2.3-rc.1) leva junto os testes, para rodar num PC de verdade.
+      - if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+        shell: pwsh
+        run: |
+          $exe = cargo test --locked --no-run --message-format=json 2>$null | ConvertFrom-Json | Where-Object executable | Select-Object -Last 1 -ExpandProperty executable
+          Copy-Item $exe testes.exe
+      - if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testes-windows-x64
+          path: testes.exe
 
   linux:
     runs-on: ubuntu-latest
@@ -79,11 +90,14 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: spotirust-windows-x64
+          pattern: "*-windows-x64"
+          merge-multiple: true
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with: { subject-path: spotirust.exe }
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum spotirust.exe > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" spotirust.exe SHA256SUMS --title "SpotiRust $GITHUB_REF_NAME" --generate-notes
+          files=(*.exe)
+          sha256sum "${files[@]}" > SHA256SUMS
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS "$kind" --title "SpotiRust $GITHUB_REF_NAME" --generate-notes
