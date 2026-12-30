@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, path::Path};
 
-pub const DEFAULT_THEME: &str = "SpotiRust";
+pub const DEFAULT_THEME: &str = "Spotify";
+/// Temas trazidos do Marketplace; os nomes já dizem a origem.
+pub const MARKET_FILE: &str = "Marketplace.ini";
 const BUNDLED: &str = include_str!("../assets/themes.ini");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,26 +25,26 @@ pub struct Palette {
 impl Default for Palette {
     fn default() -> Self {
         Palette {
-            text: 0xf4f1ec,
-            subtext: 0xa9a5a0,
-            sidebar_text: 0xf4f1ec,
-            main: 0x141416,
-            sidebar: 0x0c0c0d,
-            player: 0x0c0c0d,
-            card: 0x1f1f22,
-            hover: 0x29292d,
-            button: 0xf2703f,
-            on_button: 0x141416,
-            disabled: 0x47474c,
+            text: 0xffffff,
+            subtext: 0xb3b3b3,
+            sidebar_text: 0xffffff,
+            main: 0x121212,
+            sidebar: 0x121212,
+            player: 0x000000,
+            card: 0x1f1f1f,
+            hover: 0x2a2a2a,
+            button: 0x1ed760,
+            on_button: 0x000000,
+            disabled: 0x4d4d4d,
         }
     }
 }
 
-fn luma(c: u32) -> u32 {
+pub fn luma(c: u32) -> u32 {
     (299 * (c >> 16 & 255) + 587 * (c >> 8 & 255) + 114 * (c & 255)) / 1000
 }
 
-fn mix(a: u32, b: u32, pct: u32) -> u32 {
+pub fn mix(a: u32, b: u32, pct: u32) -> u32 {
     let ch = |s: u32| ((a >> s & 255) * (100 - pct) + (b >> s & 255) * pct) / 100;
     ch(16) << 16 | ch(8) << 8 | ch(0)
 }
@@ -118,6 +120,48 @@ pub fn parse_ini(src: &str) -> Vec<(String, Palette)> {
         .collect()
 }
 
+/// Só as cores de um `color.ini`, com o nome do tema na frente de cada seção.
+pub fn prefixed(src: &str, theme: &str) -> String {
+    let clean = |n: &str| n.replace(['[', ']', '\r', '\n'], "").trim().to_string();
+    let (mut out, mut any) = (String::new(), false);
+    for line in src.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if let Some(n) = line.strip_prefix('[').and_then(|l| l.split(']').next()) {
+            out += &format!("[{}/{}]\n", clean(theme), clean(n));
+            any = true;
+        } else if let Some((k, v)) = line.split_once('=')
+            && any
+            && let Some(c) = parse_color(v)
+            && k.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            out += &format!("{}={c:06x}\n", k.trim());
+        }
+    }
+    out
+}
+
+/// Escurece a cor da capa até o texto claro ficar legível, ou clareia num tema claro.
+pub fn tint(c: u32, main: u32) -> u32 {
+    if luma(main) > 128 {
+        return mix(c, 0xffffff, 60);
+    }
+    let l = luma(c);
+    if l > 85 { mix(c, 0, 100 - 8500 / l) } else { c }
+}
+
+/// Cor de destaque tirada da capa, com brilho suficiente para botões.
+pub fn accent(c: u32, p: &mut Palette) {
+    let light = luma(p.main) > 128;
+    let mut c = c;
+    for _ in 0..8 {
+        if luma(c).abs_diff(luma(p.main)) >= 100 {
+            break;
+        }
+        c = mix(c, if light { 0 } else { 0xffffff }, 18);
+    }
+    p.button = c;
+    p.on_button = contrast(c, if light { 0xffffff } else { 0 });
+}
+
 /// Temas embutidos mais os `.ini` que a pessoa colocar em `dir`.
 pub fn load_all(dir: &Path) -> Vec<(String, Palette)> {
     let mut all = vec![(DEFAULT_THEME.to_string(), Palette::default())];
@@ -136,7 +180,7 @@ pub fn load_all(dir: &Path) -> Vec<(String, Palette)> {
             Ok(s) => all.extend(
                 parse_ini(&s)
                     .into_iter()
-                    .map(|(n, p)| (format!("{stem}/{n}"), p)),
+                    .map(|(n, p)| (if f.ends_with(MARKET_FILE) { n } else { format!("{stem}/{n}") }, p)),
             ),
             Err(e) => log::warn!("tema {} ignorado: {e}", f.display()),
         }
@@ -156,6 +200,22 @@ mod tests {
         assert_eq!(t[0].1.main, 0x2e3440);
         assert_eq!(t[0].1.button, 0x88aaff);
         assert_eq!(t[0].1.text, 0xeceff4);
+    }
+
+    #[test]
+    fn rewrites_sections_and_keeps_only_colors() {
+        let s = prefixed("antes = fff\n[Base]\ntext = #FFF ; oi\nmau = url(x)\n[Du\u{e9}s]\nmain=101010", "Lua ]x");
+        assert_eq!(s, "[Lua x/Base]\ntext=ffffff\n[Lua x/Dués]\nmain=101010\n");
+    }
+
+    #[test]
+    fn cover_colors_stay_readable() {
+        assert!(luma(tint(0xf0e060, 0x121212)) <= 90);
+        for c in [0x101020, 0xf0f0f0, 0x802020] {
+            let mut p = Palette::default();
+            accent(c, &mut p);
+            assert!(luma(p.button).abs_diff(luma(p.on_button)) >= 90, "{c:x}");
+        }
     }
 
     #[test]

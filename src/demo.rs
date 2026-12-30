@@ -51,7 +51,7 @@ pub fn playlists() -> Vec<PlaylistRef> {
     LISTS
         .iter()
         .enumerate()
-        .map(|(i, n)| PlaylistRef { id: i.to_string(), name: (*n).into(), writable: true, cover: format!("demo:{}", (i + 3) % 8) })
+        .map(|(i, n)| PlaylistRef { id: i.to_string(), name: (*n).into(), writable: true, cover: format!("demo:{}", (i + 3) % 8), owner: "Demonstração".into() })
         .collect()
 }
 

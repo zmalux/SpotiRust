@@ -1,0 +1,91 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: 28px;
+    font-weight: 700;
+    overflow: elide;
+}
+
+export component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+export component Note inherits Text {
+    color: Theme.subtext;
+    wrap: word-wrap;
+}
+
+export component LyricsView inherits Rectangle {
+    in property <[string]> lines;
+    in property <int> current: -1;
+    in property <bool> synced;
+    in property <string> status;
+    in property <length> size: 24px;
+    in property <length> line-height: size * 2;
+    clip: true;
+    if root.lines.length == 0: Note {
+        text: root.status;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 80%;
+        font-size: 16px;
+    }
+    if root.synced && root.lines.length > 0: Rectangle {
+        // A linha cantada fica no terço superior, com o resto passando por baixo.
+        y: root.height * 0.36 - max(root.current, 0) * root.line-height;
+        width: 100%;
+        height: root.lines.length * root.line-height;
+        animate y { duration: 260ms; easing: ease-out; }
+        for line[i] in root.lines: Text {
+            // Só monta o que está perto da área visível.
+            visible: abs(i - max(root.current, 0)) < 14;
+            y: i * root.line-height;
+            x: 24px;
+            width: parent.width - 48px;
+            height: root.line-height;
+            vertical-alignment: center;
+            text: line;
+            overflow: elide;
+            font-size: root.size;
+            font-weight: 700;
+            color: i == root.current ? Theme.text : Theme.text.with-alpha(i < root.current ? 30% : 55%);
+        }
+    }
+    if !root.synced && root.lines.length > 0: ScrollView {
+        VerticalLayout {
+            padding: 24px;
+            alignment: start;
+            for line in root.lines: Text {
+                text: line == "" ? " " : line;
+                font-size: root.size * 0.8;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component LyricsPopup inherits Window {
+    title: "Letra · SpotiRust";
+    always-on-top: true;
+    preferred-width: 420px;
+    preferred-height: 260px;
+    min-width: 260px;
+    min-height: 120px;
+    background: Theme.main;
+    in property <[string]> lines;
+    in property <int> current;
+    in property <bool> synced;
+    in property <string> status;
+    LyricsView {
+        lines: root.lines;
+        current: root.current;
+        synced: root.synced;
+        status: root.status;
+        size: 18px;
+    }
+}

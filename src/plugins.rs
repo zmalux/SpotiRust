@@ -21,6 +21,11 @@ pub const CATALOG: &[Info] = &[
     Info { id: "lyrics", name: "Lyrics Plus", desc: "Letra sincronizada do Spotify e, se faltar, do LRCLIB (envia título e artista ao lrclib.net).", default_on: true },
     Info { id: "popup-lyrics", name: "Pop-up Lyrics", desc: "Janela pequena com a letra, sempre por cima das outras.", default_on: false },
     Info { id: "new-releases", name: "New Releases", desc: "Lançamentos recentes dos artistas que você segue.", default_on: true },
+    Info { id: "sleep-timer", name: "Sleep Timer", desc: "A lua no player para a música em 15, 30 ou 60 minutos, ou no fim da faixa.", default_on: true },
+    Info { id: "dynamic-theme", name: "Dynamic Theme", desc: "A cor de destaque acompanha a capa da música que está tocando.", default_on: false },
+    Info { id: "sort-play", name: "Sort Play", desc: "Clique em Título, Álbum ou Duração para ordenar a lista e tocar nessa ordem.", default_on: true },
+    Info { id: "playlist-stats", name: "Playlist Stats", desc: "Mostra quantas músicas a lista tem e quanto tempo dura.", default_on: true },
+    Info { id: "volume-percentage", name: "Volume Percentage", desc: "Mostra o volume em porcentagem. A roda do mouse sobre a barra muda de 5 em 5.", default_on: true },
     Info { id: "skip-explicit", name: "Auto Skip Explicit", desc: "Pula músicas marcadas como explícitas.", default_on: false },
     Info { id: "webnowplaying", name: "WebNowPlaying", desc: "Envia a música atual ao Rainmeter (ws://localhost:8974) e aceita comandos dele.", default_on: false },
 ];

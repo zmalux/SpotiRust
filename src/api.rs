@@ -175,6 +175,7 @@ impl Api {
                         .as_bool()
                         .unwrap_or(!me.is_empty() && owner["uri"] == *me),
                     cover: image(&d["images"]["items"][0]["sources"], 160),
+                    owner: owner["name"].as_str().or(owner["username"].as_str()).unwrap_or_default().into(),
                 })
             }));
             offset += n;

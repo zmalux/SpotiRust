@@ -34,6 +34,21 @@ fn decode(bytes: &[u8], size: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
     Some(SharedPixelBuffer::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height()))
 }
 
+/// Cor dominante, com peso maior para os tons vivos.
+pub fn dominant(b: &SharedPixelBuffer<Rgb8Pixel>) -> u32 {
+    let mut sum = [0u64; 4];
+    for p in b.as_slice().iter().step_by(7) {
+        let (hi, lo) = (p.r.max(p.g).max(p.b) as u64, p.r.min(p.g).min(p.b) as u64);
+        let w = 4 + (hi - lo) * (hi - lo) / 64;
+        for (s, c) in sum.iter_mut().zip([p.r, p.g, p.b]) {
+            *s += c as u64 * w;
+        }
+        sum[3] += w;
+    }
+    let ch = |i: usize| (sum[i] / sum[3].max(1)) as u32;
+    ch(0) << 16 | ch(1) << 8 | ch(2)
+}
+
 /// Capa abstrata do modo de demonstração.
 fn demo_cover(n: u32, size: u32) -> SharedPixelBuffer<Rgb8Pixel> {
     const PAIRS: [([u8; 3], [u8; 3]); 8] = [
@@ -74,5 +89,10 @@ mod tests {
         let b = decode(png.get_ref(), 64).unwrap();
         assert_eq!((b.width(), b.height()), (64, 32));
         assert!(decode(b"nada", 64).is_none());
+        let mut c = SharedPixelBuffer::<Rgb8Pixel>::new(32, 32);
+        for (i, p) in c.make_mut_slice().iter_mut().enumerate() {
+            *p = if i % 2 == 0 { Rgb8Pixel { r: 200, g: 20, b: 20 } } else { Rgb8Pixel { r: 20, g: 20, b: 20 } };
+        }
+        assert!(dominant(&c) >> 16 > 180);
     }
 }

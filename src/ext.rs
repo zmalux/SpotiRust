@@ -84,6 +84,11 @@ pub fn link(uri: &str) -> Option<String> {
     source_of_link(&url).map(|_| url)
 }
 
+/// Endereço público de qualquer faixa, para abrir no navegador ou copiar.
+pub fn web_link(uri: &str) -> Option<String> {
+    link(uri).or_else(|| split_uri(uri).map(|(kind, id)| format!("https://open.spotify.com/{kind}/{id}")))
+}
+
 /// Aviso de espera para a pessoa.
 pub type Notify = dyn Fn(&str) + Send + Sync;
 
@@ -566,6 +571,24 @@ mod tests {
         }
     }
 
+    /// O SoundCloud põe um átomo `styp` antes de cada trecho.
+    #[test]
+    fn reads_joined_segments() {
+        let f = &include_bytes!("../tests/fixtures/tone-frag.m4a")[..];
+        let (mut joined, mut i) = (vec![], 0);
+        while i + 8 <= f.len() {
+            let n = u32::from_be_bytes(f[i..i + 4].try_into().unwrap()) as usize;
+            if &f[i + 4..i + 8] == b"moof" {
+                joined.extend_from_slice(b"\0\0\0\x14stypmsdh\0\0\0\0msdh");
+            }
+            joined.extend_from_slice(&f[i..i + n]);
+            i += n;
+        }
+        assert!(joined.len() > f.len());
+        let count = |b: &[u8]| decode(&stream::Audio::whole(b), &Default::default()).unwrap().0.count();
+        assert_eq!(count(&joined), count(f));
+    }
+
     #[test]
     fn cleans_pasted_text() {
         assert_eq!(clean("  Grammys (feat. Future)\r\n\tDrake -Views \n- 2016 "), "Grammys (feat. Future) Drake Views 2016");
@@ -601,6 +624,46 @@ mod tests {
     #[ignore = "usa a internet"]
     async fn live_youtube() {
         live(Source::YouTube, "jazz piano").await;
+    }
+
+    /// O caminho inteiro de uma faixa recusada pelo Spotify, sem som: acha no YouTube, abre
+    /// a saída de áudio com volume zero, pula para 1 minuto e confere o relógio.
+    #[tokio::test]
+    #[ignore = "usa a internet e a saída de áudio"]
+    async fn live_silent_playback() {
+        let home = std::env::temp_dir().join(format!("spotirust-play-{}", std::process::id()));
+        let t = Arc::new(Track {
+            uri: "spotify:track:x".into(),
+            name: "Envolver".into(),
+            artists: vec![ArtistRef { name: "Anitta".into(), uri: String::new() }],
+            duration_ms: 194_000,
+            ..Default::default()
+        });
+        let t0 = std::time::Instant::now();
+        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), &t).await.unwrap();
+        let (tx, rx) = mpsc::channel();
+        let p = Player::new(0.0, move |e| drop(tx.send(e)));
+        p.load(1, audio, 0);
+        let next = |what: &str| loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect(what) {
+                Event::Playing(ms) => return ms,
+                Event::Unavailable(_) => panic!("{what}: não abriu"),
+                _ => {}
+            }
+        };
+        next("início");
+        println!("do clique ao som: {:?}", t0.elapsed());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while rx.try_recv().is_ok() {}
+        p.seek(60_000);
+        assert!((59_000..62_000).contains(&next("busca")));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while rx.try_recv().is_ok() {}
+        p.play();
+        let at = next("relógio");
+        println!("dois segundos depois de pular para 1:00: {at} ms");
+        assert!((61_000..64_500).contains(&at));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// Uma faixa do Spotify encontrada no YouTube.

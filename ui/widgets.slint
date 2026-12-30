@@ -13,12 +13,12 @@ export component IconButton inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     in property <length> icon-size: 18px;
-    in property <color> tint: Theme.text;
+    in property <color> tint: Theme.subtext;
     callback clicked;
-    width: 34px;
-    height: 34px;
-    border-radius: 4px;
-    background: ta.has-hover && enabled ? Theme.hover : transparent;
+    width: 32px;
+    height: 32px;
+    border-radius: self.height / 2;
+    background: transparent;
     accessible-role: button;
     accessible-label: label;
     accessible-enabled: enabled;
@@ -27,7 +27,7 @@ export component IconButton inherits Rectangle {
         source: root.icon;
         width: root.icon-size;
         height: root.icon-size;
-        tint: !root.enabled ? Theme.disabled : root.active ? Theme.button : root.tint;
+        tint: !root.enabled ? Theme.disabled : root.active ? Theme.button : ta.has-hover ? Theme.text : root.tint;
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -41,10 +41,10 @@ export component TextButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> enabled: true;
     callback clicked;
-    height: 36px;
+    height: 34px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 4px;
+    border-radius: 17px;
     background: primary ? (enabled ? Theme.button : Theme.disabled) : ta.has-hover ? Theme.hover : Theme.card;
     accessible-role: button;
     accessible-label: text;
@@ -69,21 +69,27 @@ export component TextButton inherits Rectangle {
 }
 
 export component Field inherits Rectangle {
+    in property <image> icon;
+    in property <length> pad: 12px;
     in property <string> placeholder;
     in-out property <string> text <=> input.text;
     callback accepted(string);
+    callback edited(string);
     callback cancelled;
     public function take-focus() { input.focus(); input.select-all(); }
     height: 38px;
-    border-radius: 4px;
-    border-width: 1px;
-    border-color: input.has-focus ? Theme.button : Theme.hover;
+    border-radius: self.height / 2;
+    border-width: input.has-focus ? 2px : 0px;
+    border-color: Theme.text;
     background: Theme.card;
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: 10px;
+        if root.icon.width > 0: VerticalLayout { alignment: center; Icon { source: root.icon; width: 22px; height: 22px; tint: Theme.subtext; } }
         Rectangle {
             clip: true;
+            horizontal-stretch: 1;
             if input.text == "": Text {
                 x: 0;
                 text: root.placeholder;
@@ -102,6 +108,7 @@ export component Field inherits Rectangle {
                 accessible-role: text-input;
                 accessible-label: root.placeholder;
                 accepted => { root.accepted(self.text); }
+                edited => { root.edited(self.text); }
                 key-pressed(e) => {
                     if (e.text == Key.Escape) { root.cancelled(); return accept; }
                     reject
@@ -145,6 +152,7 @@ export component Bar inherits Rectangle {
     in property <float> mark-a: -1;
     in property <float> mark-b: -1;
     callback moved-to(float);
+    callback wheel(float);
     property <float> drag: 0;
     property <float> shown: ta.pressed ? drag : value;
     height: 18px;
@@ -195,5 +203,33 @@ export component Bar inherits Rectangle {
             root.drag = self.at();
             if (root.live) { root.moved-to(root.drag); }
         }
+        scroll-event(e) => {
+            if (!root.live) { return reject; }
+            root.wheel(e.delta-y > 0 ? 0.05 : -0.05);
+            accept
+        }
     }
+}
+
+/// Botão redondo de tocar.
+export component PlayButton inherits Rectangle {
+    in property <bool> playing;
+    in property <length> size: 32px;
+    in property <color> fill: Theme.text;
+    in property <color> ink: Theme.player;
+    callback clicked;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: ta.has-hover ? fill.brighter(12%) : fill;
+    accessible-role: button;
+    accessible-label: playing ? "Pausar" : "Tocar";
+    accessible-action-default => { root.clicked(); }
+    Icon {
+        source: root.playing ? @image-url("../assets/icons/pause.svg") : @image-url("../assets/icons/play.svg");
+        width: root.size * 0.5;
+        height: root.size * 0.5;
+        tint: root.ink;
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }

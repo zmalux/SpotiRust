@@ -6,6 +6,7 @@ use crate::{
     config::{Bookmark, Config},
     demo, engine,
     ext::{self, Source},
+    market,
     lyrics::{self, Lyrics},
     model::*,
     plugins::{self, Loop, SkipReason},
@@ -129,6 +130,8 @@ pub struct PageData {
     pub tracks: Vec<TrackRef>,
     /// Cartões em grade no lugar da faixa horizontal.
     pub grid: bool,
+    /// "Playlist", "Álbum"… acima do título.
+    pub kind: &'static str,
     /// Texto para a página vazia.
     pub empty: String,
     more: Option<More>,
@@ -184,6 +187,12 @@ pub enum Cmd {
     SetTheme(String),
     SetBitrate(u16),
     SetNormalisation(bool),
+    SetSubstitute(bool),
+    /// Coluna: 1 título, 2 álbum, 3 duração.
+    Sort(i32),
+    Sleep,
+    FetchThemes,
+    ThemesFetched(Result<usize>),
     RefreshDevices,
     SetDevice(String),
     Quit(oneshot::Sender<()>),
@@ -223,7 +232,14 @@ pub enum UiMsg {
     Plugins(Vec<(&'static plugins::Info, bool)>),
     Themes(Vec<(String, Palette)>, String),
     Theme(Palette),
-    Settings { bitrate: u16, normalisation: bool },
+    Settings { bitrate: u16, normalisation: bool, substitute: bool },
+    Rows(Vec<TrackRef>, i32),
+    Stats(String),
+    UpNext(Option<TrackRef>),
+    /// A faixa atual do Spotify está saindo pelo YouTube.
+    Outside(bool),
+    Sleep(String),
+    ThemesBusy(bool),
     Devices(Vec<Device>, String),
     Toast(String),
 }
@@ -235,6 +251,14 @@ enum Output {
     Demo,
     Local,
     Remote(String),
+}
+
+/// Quando parar sozinho.
+#[derive(Clone, Copy, PartialEq)]
+enum Sleep {
+    Off,
+    At(Instant, u64),
+    TrackEnd,
 }
 
 pub struct App {
@@ -286,17 +310,32 @@ pub struct App {
     lyrics: Lyrics,
     lyric_line: i32,
     themes: Vec<(String, Palette)>,
+    themes_busy: bool,
+    sort: i32,
+    /// Ordem original da lista enquanto ela está ordenada.
+    unsorted: Vec<TrackRef>,
+    sleep: Sleep,
+    sleep_text: String,
     wnp_tx: watch::Sender<wnp::Status>,
     wnp_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl App {
     pub fn new(dir: PathBuf, demo: bool, tx: mpsc::UnboundedSender<Cmd>, ui: UiFn) -> App {
-        let cfg = Config::load(&dir);
+        let mut cfg = Config::load(&dir);
+        let themes = theme::load_all(&dir.join("themes"));
+        if !themes.iter().any(|(n, _)| *n == cfg.theme) {
+            cfg.theme = theme::DEFAULT_THEME.into();
+        }
         let mut queue = Queue::default();
         queue.repeat = Repeat::Off;
         App {
-            themes: theme::load_all(&dir.join("themes")),
+            themes,
+            themes_busy: false,
+            sort: 0,
+            unsorted: vec![],
+            sleep: Sleep::Off,
+            sleep_text: String::new(),
             api: None,
             dir,
             cfg,
@@ -479,8 +518,14 @@ impl App {
                     self.queue.extend(t.clone());
                 }
                 if g == self.page_gen {
-                    self.tracks.extend(t.iter().cloned());
-                    self.send(UiMsg::Append(t));
+                    if self.sort == 0 {
+                        self.tracks.extend(t.iter().cloned());
+                        self.send(UiMsg::Append(t));
+                    } else {
+                        self.unsorted.extend(t);
+                        self.resort();
+                    }
+                    self.send(UiMsg::Stats(stats(&self.tracks)));
                 }
             }
 
@@ -610,6 +655,39 @@ impl App {
                 self.cfg.normalisation = on;
                 self.audio_changed();
             }
+            Cmd::SetSubstitute(on) => {
+                self.cfg.substitute = on;
+                self.save();
+                self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: on });
+            }
+            Cmd::Sort(col) => self.sort_by(col),
+            Cmd::Sleep => self.cycle_sleep(),
+            Cmd::FetchThemes => {
+                if self.themes_busy {
+                    return;
+                }
+                if self.is_demo() {
+                    return self.toast("Na demonstração o app não usa a internet.");
+                }
+                self.themes_busy = true;
+                self.send(UiMsg::ThemesBusy(true));
+                let (dir, tx) = (self.dir.join("themes"), self.tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::ThemesFetched(market::fetch(&dir).await));
+                });
+            }
+            Cmd::ThemesFetched(r) => {
+                self.themes_busy = false;
+                self.send(UiMsg::ThemesBusy(false));
+                match r {
+                    Ok(n) => {
+                        self.themes = theme::load_all(&self.dir.join("themes"));
+                        self.send(UiMsg::Themes(self.themes.clone(), self.cfg.theme.clone()));
+                        self.toast(format!("{n} esquemas de cores do Marketplace prontos para usar"));
+                    }
+                    Err(e) => self.toast(format!("Os temas não vieram: {e:#}")),
+                }
+            }
             Cmd::RefreshDevices => {
                 if self.is_demo() {
                     self.send(UiMsg::Devices(demo::devices(), String::new()));
@@ -657,7 +735,7 @@ impl App {
         self.apply_theme();
         self.send_modes();
         self.send_plugins();
-        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation });
+        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: self.cfg.substitute });
         self.toggle_wnp();
         if self.is_demo() {
             self.playlists = demo::playlists();
@@ -789,7 +867,7 @@ impl App {
     /// Bitrate e normalização só valem num player novo.
     fn audio_changed(&mut self) {
         self.save();
-        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation });
+        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: self.cfg.substitute });
         if self.local.is_some() {
             self.pos_ms = self.position();
             self.pos_at = Instant::now();
@@ -831,6 +909,8 @@ impl App {
         self.page_gen += 1;
         self.waiting_api = false;
         self.tracks.clear();
+        self.unsorted.clear();
+        self.sort = 0;
         let data = self.local_page();
         let wait = data.is_none() && self.page.view() == "browse";
         self.tracks = data.as_ref().map(|d| d.tracks.clone()).unwrap_or_default();
@@ -887,6 +967,7 @@ impl App {
     }
 
     fn send_page(&self, data: Option<PageData>) {
+        let total = data.as_ref().map(|d| stats(&d.tracks)).unwrap_or_default();
         self.send(UiMsg::Page {
             view: self.page.view(),
             nav: self.page.nav_id(),
@@ -896,6 +977,71 @@ impl App {
             can_back: !self.back.is_empty(),
             can_forward: !self.forward.is_empty(),
         });
+        self.send(UiMsg::Stats(total));
+    }
+
+    fn sort_by(&mut self, col: i32) {
+        // Nestas páginas a posição da linha tem significado próprio.
+        if !self.plugin("sort-play") || matches!(self.page, Page::Queue | Page::Bookmarks | Page::Trash) {
+            return;
+        }
+        if self.sort == 0 {
+            self.unsorted = self.tracks.clone();
+        }
+        // Crescente, decrescente e de volta à ordem original.
+        self.sort = if self.sort == col { -col } else if self.sort == -col { 0 } else { col };
+        self.resort();
+    }
+
+    fn resort(&mut self) {
+        self.tracks = self.unsorted.clone();
+        match self.sort.abs() {
+            1 => self.tracks.sort_by_cached_key(|t| t.name.to_lowercase()),
+            2 => self.tracks.sort_by_cached_key(|t| t.album.to_lowercase()),
+            3 => self.tracks.sort_by_key(|t| t.duration_ms),
+            _ => self.unsorted.clear(),
+        }
+        if self.sort < 0 {
+            self.tracks.reverse();
+        }
+        self.send(UiMsg::Rows(self.tracks.clone(), self.sort));
+    }
+
+    fn cycle_sleep(&mut self) {
+        let at = |m: u64| Sleep::At(Instant::now() + Duration::from_secs(m * 60), m);
+        let (next, text) = match self.sleep {
+            Sleep::Off => (at(15), "A música para em 15 minutos"),
+            Sleep::At(_, 15) => (at(30), "A música para em 30 minutos"),
+            Sleep::At(_, 30) => (at(60), "A música para em 1 hora"),
+            Sleep::At(..) => (Sleep::TrackEnd, "A música para no fim desta faixa"),
+            Sleep::TrackEnd => (Sleep::Off, "A música não vai parar sozinha"),
+        };
+        self.sleep = next;
+        self.toast(text);
+        self.send_sleep();
+    }
+
+    fn send_sleep(&mut self) {
+        let text = match self.sleep {
+            Sleep::Off => String::new(),
+            Sleep::At(t, _) => format!("{} min", t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60)),
+            Sleep::TrackEnd => "fim".into(),
+        };
+        if text != self.sleep_text {
+            self.sleep_text = text.clone();
+            self.send(UiMsg::Sleep(text));
+        }
+    }
+
+    /// A faixa acabou sozinha.
+    fn finished(&mut self) {
+        if self.sleep == Sleep::TrackEnd {
+            self.sleep = Sleep::Off;
+            self.send_sleep();
+            return self.stop();
+        }
+        let t = self.queue.next(true);
+        self.play_from(t, false);
     }
 
     fn page_loaded(&mut self, r: Result<PageData>) {
@@ -929,6 +1075,7 @@ impl App {
             },
             Page::External => PageData {
                 title: "YouTube e SoundCloud".into(),
+                kind: "Coleção",
                 subtitle: "Curtidas salvas neste computador".into(),
                 tracks: self.cfg.external.iter().cloned().map(Arc::new).collect(),
                 empty: "Busque no YouTube ou no SoundCloud e curta uma música para ela aparecer aqui.".into(),
@@ -976,6 +1123,7 @@ impl App {
     }
 
     fn refresh_queue_page(&mut self) {
+        self.send(UiMsg::UpNext(self.queue.upcoming(1).first().cloned()));
         if self.page == Page::Queue {
             self.show();
         }
@@ -1181,6 +1329,7 @@ impl App {
         self.set_position(pos);
         self.loaded = false;
         self.via_ext = matches!(self.output, Output::Local) && !self.is_ext() && self.opens_outside(&t);
+        self.send(UiMsg::Outside(self.via_ext));
         match &self.output {
             Output::Demo => self.loaded = true,
             Output::Remote(_) if self.is_ext() => {
@@ -1220,6 +1369,7 @@ impl App {
     fn track_changed(&mut self) {
         let t = self.queue.current().cloned();
         self.send(UiMsg::Now(t.clone()));
+        self.send(UiMsg::UpNext(self.queue.upcoming(1).first().cloned()));
         self.send_loop();
         self.send_progress();
         self.liked = false;
@@ -1371,10 +1521,7 @@ impl App {
                 self.send_progress();
             }
             // Um fim de faixa que já estava a caminho quando outra foi pedida não conta.
-            Ended(id) if !self.awaiting_id && id == self.request_id => {
-                let t = self.queue.next(true);
-                self.play_from(t, false);
-            }
+            Ended(id) if !self.awaiting_id && id == self.request_id => self.finished(),
             Unavailable(id) if !self.awaiting_id && id == self.request_id => self.unavailable(),
             Ended(_) | Unavailable(_) => {}
             PreloadNext => {
@@ -1451,9 +1598,14 @@ impl App {
             return;
         }
         if self.is_demo() && self.queue.current().is_some_and(|t| pos >= t.duration_ms) {
-            let t = self.queue.next(true);
-            self.play_from(t, false);
-            return;
+            return self.finished();
+        }
+        if let Sleep::At(t, _) = self.sleep {
+            if Instant::now() >= t {
+                self.sleep = Sleep::Off;
+                self.toggle();
+            }
+            self.send_sleep();
         }
         self.prefetch(pos);
         self.send_progress();
@@ -1582,10 +1734,7 @@ impl App {
                 self.toast("A rádio só funciona com músicas do Spotify.");
             }
             RowAction::OpenSite => {
-                let url = ext::link(&t.uri).or_else(|| {
-                    split_uri(&t.uri).map(|(kind, id)| format!("https://open.spotify.com/{kind}/{id}"))
-                });
-                if let Some(u) = url.filter(|_| !self.is_demo())
+                if let Some(u) = ext::web_link(&t.uri).filter(|_| !self.is_demo())
                     && let Err(e) = open::that_detached(u)
                 {
                     self.toast(format!("O navegador não abriu: {e}"));
@@ -1645,6 +1794,10 @@ impl App {
         match id {
             "webnowplaying" => self.toggle_wnp(),
             "loopy" if !on => self.handle(Cmd::LoopClear),
+            "sleep-timer" if !on => {
+                self.sleep = Sleep::Off;
+                self.send_sleep();
+            }
             "lyrics" | "popup-lyrics" if on && self.lyrics.lines.is_empty() => self.fetch_lyrics(),
             _ => {}
         }
@@ -1730,6 +1883,32 @@ impl App {
     }
 }
 
+/// Pela hora local do computador.
+fn greeting() -> &'static str {
+    match local_hour() {
+        5..12 => "Bom dia",
+        12..18 => "Boa tarde",
+        _ => "Boa noite",
+    }
+}
+
+#[cfg(windows)]
+fn local_hour() -> u16 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(t: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8];
+    // SAFETY: SYSTEMTIME são oito WORDs; a hora é a quinta.
+    unsafe { GetLocalTime(&mut t) };
+    t[4]
+}
+
+#[cfg(not(windows))]
+fn local_hour() -> u16 {
+    12
+}
+
 fn notifier(tx: &mpsc::UnboundedSender<Cmd>) -> impl Fn(&str) + Send + Sync + 'static {
     let tx = tx.clone();
     move |m| drop(tx.send(Cmd::Toast(m.into())))
@@ -1742,7 +1921,7 @@ async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
             let (tracks, mut cards) = recent?;
             cards.extend(artists.unwrap_or_default());
             PageData {
-                title: "Início".into(),
+                title: greeting().into(),
                 subtitle: "Tocadas recentemente".into(),
                 tracks,
                 cards,
@@ -1765,6 +1944,7 @@ async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
             let (tracks, more) = api.liked(0).await?;
             PageData {
                 title: "Músicas curtidas".into(),
+                kind: "Playlist",
                 tracks,
                 more,
                 empty: "Você ainda não curtiu nenhuma música.".into(),
@@ -1774,6 +1954,7 @@ async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
         Page::Playlist(id) => {
             let (c, tracks, more) = api.playlist(id).await?;
             PageData {
+                kind: "Playlist",
                 title: c.title,
                 subtitle: c.subtitle,
                 cover: c.cover,
@@ -1785,13 +1966,13 @@ async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
         }
         Page::Album(id) => {
             let (c, tracks) = api.album(id).await?;
-            PageData { title: c.title, subtitle: c.subtitle, cover: c.cover, tracks, ..Default::default() }
+            PageData { kind: "Álbum", title: c.title, subtitle: c.subtitle, cover: c.cover, tracks, ..Default::default() }
         }
         Page::Artist(id) => {
             let (artist, tracks, cards) = api.artist(id).await?;
             PageData {
                 title: artist.title,
-                subtitle: "Artista".into(),
+                kind: "Artista",
                 cover: artist.cover,
                 grid: tracks.is_empty(),
                 tracks,
@@ -1815,7 +1996,7 @@ fn demo_page(page: &Page, lists: &[PlaylistRef]) -> PageData {
     let base = PageData::default();
     match page {
         Page::Home => PageData {
-            title: "Início".into(),
+            title: greeting().into(),
             subtitle: "Tocadas recentemente".into(),
             cards: demo::albums(),
             tracks: demo::tracks(0, 50),
@@ -1831,16 +2012,16 @@ fn demo_page(page: &Page, lists: &[PlaylistRef]) -> PageData {
         Page::Playlist(id) => {
             let i: usize = id.parse().unwrap_or(0);
             let p = lists.get(i).cloned().unwrap_or_default();
-            PageData { title: p.name, subtitle: "Demonstração".into(), cover: p.cover, tracks: demo::tracks(i * 40, 1000), ..base }
+            PageData { kind: "Playlist", title: p.name, subtitle: "Demonstração".into(), cover: p.cover, tracks: demo::tracks(i * 40, 1000), ..base }
         }
         Page::Album(id) => {
             let i: usize = id.parse().unwrap_or(0);
             let c = demo::albums().swap_remove(i % 8);
-            PageData { title: c.title, subtitle: c.subtitle, cover: c.cover, tracks: demo::tracks(i * 3, 3), ..base }
+            PageData { kind: "Álbum", title: c.title, subtitle: c.subtitle, cover: c.cover, tracks: demo::tracks(i * 3, 3), ..base }
         }
         Page::Artist(id) => PageData {
             title: demo::artist(id),
-            subtitle: "Artista".into(),
+            kind: "Artista",
             cover: format!("demo:{id}"),
             cards: demo::albums(),
             tracks: demo::tracks(0, 80).into_iter().step_by(8).collect(),
@@ -1853,7 +2034,7 @@ fn demo_page(page: &Page, lists: &[PlaylistRef]) -> PageData {
             grid: true,
             ..base
         },
-        _ => PageData { title: "Músicas curtidas".into(), tracks: demo::tracks(0, 2000), ..base },
+        _ => PageData { kind: "Playlist", title: "Músicas curtidas".into(), tracks: demo::tracks(0, 2000), ..base },
     }
 }
 
@@ -2032,6 +2213,40 @@ mod tests {
         // Um evento atrasado do player do Spotify não mexe na faixa externa.
         r.app.handle(Cmd::Engine(r.app.local_gen, engine::Event::Paused(5)));
         assert!(r.app.playing);
+    }
+
+    #[tokio::test]
+    async fn sorts_and_restores_the_list() {
+        let mut r = Rig::new("sort");
+        r.app.handle(Cmd::Nav(Page::Playlist("1".into())));
+        let before: Vec<_> = r.app.tracks.iter().map(|t| t.uri.clone()).collect();
+        r.app.handle(Cmd::Sort(3));
+        assert!(r.app.tracks.is_sorted_by_key(|t| t.duration_ms));
+        let g = r.app.page_gen;
+        r.app.handle(Cmd::More(g, vec![demo::track(0)]));
+        assert!(r.app.tracks.is_sorted_by_key(|t| t.duration_ms));
+        r.app.handle(Cmd::Sort(3));
+        assert!(r.app.tracks[0].duration_ms >= r.app.tracks[1].duration_ms);
+        r.app.handle(Cmd::Sort(3));
+        assert!(r.app.tracks.iter().map(|t| &t.uri).take(before.len()).eq(before.iter()));
+        assert_eq!(r.app.tracks.len(), before.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn sleep_timer_stops_the_music() {
+        let mut r = Rig::new("sleep");
+        r.app.handle(Cmd::PlayRow(0));
+        r.app.handle(Cmd::Sleep);
+        assert_eq!(r.app.sleep_text, "15 min");
+        r.app.sleep = Sleep::At(Instant::now(), 15);
+        r.app.tick();
+        assert!(!r.app.playing && r.app.sleep_text.is_empty());
+        r.app.handle(Cmd::Toggle);
+        r.app.sleep = Sleep::TrackEnd;
+        r.app.handle(Cmd::Seek(1.0));
+        r.app.tick();
+        assert!(!r.app.playing);
+        assert_eq!(r.current(), "spotify:track:demo0");
     }
 
     #[tokio::test]

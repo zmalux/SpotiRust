@@ -50,6 +50,7 @@ pub struct PlaylistRef {
     /// Só playlists próprias ou colaborativas aceitam novas faixas.
     pub writable: bool,
     pub cover: String,
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -77,6 +78,17 @@ pub fn format_ms(ms: u32) -> String {
     }
 }
 
+/// Resumo de uma lista: "12 músicas, 45 min".
+pub fn stats(t: &[TrackRef]) -> String {
+    let min = t.iter().map(|t| t.duration_ms as u64).sum::<u64>() / 60_000;
+    let n = match t.len() {
+        0 => return String::new(),
+        1 => "1 música".to_string(),
+        n => format!("{n} músicas"),
+    };
+    if min >= 60 { format!("{n}, {} h {} min", min / 60, min % 60) } else { format!("{n}, {min} min") }
+}
+
 /// `spotify:album:ID` -> `("album", "ID")`
 pub fn split_uri(uri: &str) -> Option<(&str, &str)> {
     let mut parts = uri.strip_prefix("spotify:")?.splitn(2, ':');
@@ -92,6 +104,14 @@ mod tests {
         assert_eq!(format_ms(0), "0:00");
         assert_eq!(format_ms(61_999), "1:01");
         assert_eq!(format_ms(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn sums_a_list() {
+        let t = |ms| Arc::new(Track { duration_ms: ms, ..Default::default() });
+        assert_eq!(stats(&[]), "");
+        assert_eq!(stats(&[t(120_000)]), "1 música, 2 min");
+        assert_eq!(stats(&[t(3_600_000), t(300_000)]), "2 músicas, 1 h 5 min");
     }
 
     #[test]

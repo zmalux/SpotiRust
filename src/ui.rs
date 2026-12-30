@@ -5,7 +5,7 @@ use crate::{
     images,
     model::*,
     queue::Repeat,
-    theme::Palette,
+    theme::{self, Palette},
 };
 use anyhow::Result;
 use slint::{Color, ComponentHandle, Image, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, VecModel};
@@ -20,16 +20,19 @@ use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 
 slint::include_modules!();
 
-const ROW_COVER: u32 = 80;
-const CARD_COVER: u32 = 200;
-/// Só para a tela cheia: sozinha, ocupa mais que 60 capas de linha.
+// Lado das capas na tela. A imagem é reduzida para esse tamanho vezes a escala do monitor.
+const ROW_COVER: u32 = 56;
+const CARD_COVER: u32 = 168;
+const NOW_COVER: u32 = 308;
+/// Só para a tela cheia: sozinha, ocupa mais que cem capas de linha.
 const BIG_COVER: u32 = 640;
 
-/// Quantas capas de cada tamanho ficam na memória (19 KB, 117 KB e 1,2 MB cada).
+/// Quantas capas de cada tamanho ficam na memória (9 KB, 85 KB, 285 KB e 1,2 MB cada).
 fn keep(size: u32) -> usize {
     match size {
         ROW_COVER => 120,
         CARD_COVER => 24,
+        NOW_COVER => 2,
         _ => 1,
     }
 }
@@ -41,6 +44,9 @@ enum Slot {
     Page,
     Now,
     Full,
+    Nav(usize),
+    Short(usize),
+    Next,
 }
 
 #[derive(Default)]
@@ -146,10 +152,65 @@ impl Model for Rows {
     }
 }
 
+/// "Sua Biblioteca": as coleções do app e as playlists, com capas sob demanda.
+#[derive(Default)]
+struct Library {
+    items: RefCell<Vec<Entry>>,
+    notify: ModelNotify,
+}
+
+#[derive(Clone)]
+struct Entry {
+    id: String,
+    title: String,
+    subtitle: String,
+    cover: String,
+}
+
+impl Entry {
+    fn data(&self, slot: Slot) -> NavData {
+        NavData {
+            id: self.id.as_str().into(),
+            title: self.title.as_str().into(),
+            subtitle: self.subtitle.as_str().into(),
+            cover: cover(&self.cover, ROW_COVER, slot),
+        }
+    }
+}
+
+impl Model for Library {
+    type Data = NavData;
+    fn row_count(&self) -> usize {
+        self.items.borrow().len()
+    }
+    fn row_data(&self, i: usize) -> Option<NavData> {
+        let e = self.items.borrow().get(i)?.clone();
+        Some(e.data(Slot::Nav(i)))
+    }
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Atalhos mostrados no Início.
+const SHORTCUTS: usize = 8;
+
 struct Ui {
     win: AppWindow,
     popup: RefCell<Option<LyricsPopup>>,
     rows: Rc<Rows>,
+    library: Rc<Library>,
+    shortcuts: Rc<VecModel<NavData>>,
+    playlists: RefCell<Vec<PlaylistRef>>,
+    plugins: RefCell<Vec<&'static str>>,
+    themes: RefCell<Vec<(String, Palette)>>,
+    filter: RefCell<String>,
+    next_url: RefCell<String>,
+    /// Cor da capa que está tocando.
+    now_color: Cell<Option<u32>>,
     cards: Rc<VecModel<CardData>>,
     card_urls: RefCell<Vec<String>>,
     page_url: RefCell<String>,
@@ -178,8 +239,9 @@ fn cover(url: &str, size: u32, slot: Slot) -> Image {
         let (img, fetch) = ui.store.borrow_mut().get(url, size, slot);
         if fetch {
             let url = url.to_string();
+            let px = (size as f32 * ui.win.window().scale_factor()).round() as u32;
             ui.rt.spawn(async move {
-                let buf = images::load(&url, size).await;
+                let buf = images::load(&url, px).await;
                 let _ = slint::invoke_from_event_loop(move || arrived((url, size), buf));
             });
         }
@@ -210,9 +272,29 @@ fn arrived(key: (String, u32), buf: Option<slint::SharedPixelBuffer<slint::Rgb8P
                         ui.cards.set_row_data(i, c);
                     }
                 }
-                Slot::Page if *ui.page_url.borrow() == key.0 => ui.win.set_page_cover(img.clone()),
+                Slot::Page if *ui.page_url.borrow() == key.0 => {
+                    ui.win.set_page_cover(img.clone());
+                    page_tint(ui);
+                }
+                Slot::Next if *ui.next_url.borrow() == key.0 => ui.win.set_next_cover(img.clone()),
+                Slot::Nav(i) => {
+                    let same = ui.library.items.borrow().get(i).is_some_and(|e| e.cover == key.0);
+                    if same {
+                        ui.library.notify.row_changed(i);
+                    }
+                }
+                Slot::Short(i) => {
+                    let same = ui.library.items.borrow().get(i).is_some_and(|e| e.cover == key.0);
+                    if let (true, Some(mut c)) = (same, ui.shortcuts.row_data(i)) {
+                        c.cover = img.clone();
+                        ui.shortcuts.set_row_data(i, c);
+                    }
+                }
                 Slot::Full if ui.win.get_full() && *ui.now_url.borrow() == key.0 => ui.win.set_full_cover(img.clone()),
-                Slot::Now if *ui.now_url.borrow() == key.0 => ui.win.set_now_cover(img.clone()),
+                Slot::Now if *ui.now_url.borrow() == key.0 => {
+                    ui.win.set_now_cover(img.clone());
+                    now_color(ui);
+                }
                 _ => {}
             }
         }
@@ -240,6 +322,80 @@ macro_rules! paint {
     }};
 }
 
+fn color_of(img: &Image) -> Option<u32> {
+    img.to_rgb8().map(|b| images::dominant(&b))
+}
+
+/// Cor do topo da página: a da capa, ou uma fixa para o que não tem capa.
+fn page_tint(ui: &Ui) {
+    let (w, p) = (&ui.win, ui.palette.get());
+    let c = match w.get_nav().as_str() {
+        "liked" => theme::tint(0x5038a0, p.main),
+        "external" => theme::tint(0x14694f, p.main),
+        "home" => theme::mix(p.main, p.button, 28),
+        _ => match color_of(&w.get_page_cover()) {
+            Some(c) => theme::tint(c, p.main),
+            None => theme::mix(p.main, p.text, 14),
+        },
+    };
+    w.set_page_tint(rgb(c));
+}
+
+fn now_color(ui: &Ui) {
+    ui.now_color.set(color_of(&ui.win.get_now_cover()));
+    repaint(ui);
+}
+
+/// Aplica o tema, com o destaque vindo da capa se o Dynamic Theme estiver ligado.
+fn repaint(ui: &Ui) {
+    let mut p = ui.palette.get();
+    let now = ui.now_color.get();
+    if let Some(c) = now.filter(|_| ui.plugins.borrow().contains(&"dynamic-theme")) {
+        theme::accent(c, &mut p);
+    }
+    paint!(ui.win, p);
+    if let Some(l) = &*ui.popup.borrow() {
+        paint!(l, p);
+    }
+    ui.win.set_now_tint(rgb(now.map_or(theme::mix(p.main, p.text, 14), |c| theme::tint(c, p.main))));
+}
+
+fn fill_library(ui: &Ui) {
+    let on = |id: &str| ui.plugins.borrow().contains(&id);
+    let fixed = |id: &str, title: &str, subtitle: &str| Entry { id: id.into(), title: title.into(), subtitle: subtitle.into(), cover: String::new() };
+    let mut v = vec![
+        fixed("liked", "Músicas curtidas", "Playlist"),
+        fixed("external", "YouTube e SoundCloud", "Curtidas neste computador"),
+    ];
+    v.extend(ui.playlists.borrow().iter().map(|p| Entry {
+        id: format!("playlist:{}", p.id),
+        title: p.name.clone(),
+        subtitle: if p.owner.is_empty() { "Playlist".into() } else { format!("Playlist • {}", p.owner) },
+        cover: p.cover.clone(),
+    }));
+    if on("bookmark") {
+        v.push(fixed("bookmarks", "Pontos salvos", "Bookmark"));
+    }
+    if on("trashbin") {
+        v.push(fixed("trash", "Lixeira", "Trashbin"));
+    }
+    *ui.library.items.borrow_mut() = v.clone();
+    ui.library.notify.reset();
+    ui.shortcuts.set_vec(v.iter().take(SHORTCUTS).enumerate().map(|(i, e)| e.data(Slot::Short(i))).collect::<Vec<_>>());
+}
+
+fn fill_themes(ui: &Ui) {
+    let f = ui.filter.borrow().to_lowercase();
+    let list = ui.themes.borrow();
+    ui.win.set_themes(ModelRc::new(VecModel::from_iter(list.iter().filter(|(n, _)| n.to_lowercase().contains(&f)).map(|(n, p)| ThemeData {
+        name: n.into(),
+        main: rgb(p.main),
+        sidebar: rgb(p.sidebar),
+        text: rgb(p.text),
+        button: rgb(p.button),
+    }))));
+}
+
 fn strings(v: Vec<String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from_iter(v.into_iter().map(SharedString::from)))
 }
@@ -252,7 +408,14 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             let d = data.unwrap_or_default();
             w.set_view(view.into());
             w.set_nav(nav.into());
+            w.set_page_title_size(match d.title.chars().count() {
+                0..=12 => 56.0,
+                13..=22 => 40.0,
+                _ => 28.0,
+            });
             w.set_page_title(d.title.into());
+            w.set_page_kind(d.kind.into());
+            w.set_sort(0);
             w.set_page_subtitle(d.subtitle.into());
             w.set_empty_text(d.empty.into());
             w.set_page_grid(d.grid);
@@ -262,6 +425,7 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_has_page_cover(!d.cover.is_empty());
             *ui.page_url.borrow_mut() = d.cover.clone();
             w.set_page_cover(cover(&d.cover, CARD_COVER, Slot::Page));
+            page_tint(ui);
             *ui.card_urls.borrow_mut() = d.cards.iter().map(|c| c.cover.clone()).collect();
             let cards: Vec<CardData> = d
                 .cards
@@ -269,6 +433,7 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
                 .enumerate()
                 .map(|(i, c)| CardData {
                     cover: cover(&c.cover, CARD_COVER, Slot::Card(i)),
+                    round: c.uri.starts_with("spotify:artist:"),
                     uri: c.uri.into(),
                     title: c.title.into(),
                     subtitle: c.subtitle.into(),
@@ -280,10 +445,32 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
         }
         UiMsg::Append(t) => ui.rows.append(t),
         UiMsg::Loading(on) => w.set_loading(on),
-        UiMsg::Playlists(p) => w.set_playlists(ModelRc::new(VecModel::from_iter(
-            p.into_iter().map(|p| NavData { id: p.id.into(), title: p.name.into(), writable: p.writable }),
-        ))),
-        UiMsg::Account(n) => w.set_account(n.into()),
+        UiMsg::Rows(t, sort) => {
+            w.set_sort(sort);
+            ui.rows.reset(t);
+        }
+        UiMsg::Stats(t) => w.set_page_stats(t.into()),
+        UiMsg::Playlists(p) => {
+            w.set_lists(ModelRc::new(VecModel::from_iter(
+                p.iter().filter(|p| p.writable).map(|p| ListData { id: p.id.as_str().into(), title: p.name.as_str().into() }),
+            )));
+            *ui.playlists.borrow_mut() = p;
+            fill_library(ui);
+        }
+        UiMsg::Account(n) => {
+            w.set_account_initial(n.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into());
+            w.set_account(n.into());
+        }
+        UiMsg::UpNext(t) => {
+            let t = t.unwrap_or_default();
+            w.set_next_title(t.name.as_str().into());
+            w.set_next_artist(t.artist_line().into());
+            *ui.next_url.borrow_mut() = t.cover_small.clone();
+            w.set_next_cover(cover(&t.cover_small, ROW_COVER, Slot::Next));
+        }
+        UiMsg::Outside(on) => w.set_now_outside(on),
+        UiMsg::Sleep(t) => w.set_sleep(t.into()),
+        UiMsg::ThemesBusy(on) => w.set_themes_busy(on),
         UiMsg::Login { busy, error } => {
             w.set_login_busy(busy);
             w.set_login_error(error.into());
@@ -296,7 +483,11 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_now_artist(t.artist_line().into());
             w.set_now_album(t.album.as_str().into());
             *ui.now_url.borrow_mut() = t.cover_large.clone();
-            w.set_now_cover(cover(&t.cover_large, CARD_COVER, Slot::Now));
+            w.set_now_cover(cover(&t.cover_large, NOW_COVER, Slot::Now));
+            // Enquanto a capa nova não chega, a cor antiga fica: evita um piscar cinza.
+            if t.cover_large.is_empty() || w.get_now_cover().size().width > 0 {
+                now_color(ui);
+            }
             full_cover(w);
         }
         UiMsg::Liked(on) => w.set_liked(on),
@@ -305,6 +496,7 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_progress(position_ms as f32 / duration_ms.max(1) as f32);
             w.set_time_now(format_ms(position_ms).into());
             w.set_time_total(format_ms(duration_ms).into());
+            w.set_time_left(format!("-{}", format_ms(duration_ms.saturating_sub(position_ms))).into());
         }
         UiMsg::Modes { shuffle, repeat, volume } => {
             w.set_shuffle(shuffle);
@@ -343,9 +535,9 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
                             let _ = tx.send(Cmd::SetPlugin("popup-lyrics".into(), false));
                             slint::CloseRequestResponse::HideWindow
                         });
-                        paint!(p, ui.palette.get());
                         let _ = p.show();
                         *ui.popup.borrow_mut() = Some(p);
+                        repaint(ui);
                         sync_popup(ui);
                     }
                     Err(e) => log::error!("janela da letra: {e}"),
@@ -361,7 +553,13 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_on_lyrics(on("lyrics"));
             w.set_on_releases(on("new-releases"));
             w.set_on_trash(on("trashbin"));
+            w.set_on_percent(on("volume-percentage"));
+            w.set_on_sleep(on("sleep-timer"));
+            w.set_on_stats(on("playlist-stats"));
             ui.keyboard.set(on("keyboard"));
+            *ui.plugins.borrow_mut() = list.iter().filter(|(_, on)| *on).map(|(p, _)| p.id).collect();
+            fill_library(ui);
+            repaint(ui);
             w.set_plugins(ModelRc::new(VecModel::from_iter(list.into_iter().map(|(p, on)| PluginData {
                 id: p.id.into(),
                 name: p.name.into(),
@@ -371,24 +569,18 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
         }
         UiMsg::Themes(all, current) => {
             w.set_theme_name(current.into());
-            if w.get_themes().row_count() != all.len() {
-                w.set_themes(ModelRc::new(VecModel::from_iter(all.into_iter().map(|(n, p)| ThemeData {
-                    name: n.into(),
-                    main: rgb(p.main),
-                    sidebar: rgb(p.sidebar),
-                    text: rgb(p.text),
-                    button: rgb(p.button),
-                }))));
+            if ui.themes.borrow().len() != all.len() {
+                *ui.themes.borrow_mut() = all;
+                fill_themes(ui);
             }
         }
         UiMsg::Theme(p) => {
             ui.palette.set(p);
-            paint!(w, p);
-            if let Some(l) = &*ui.popup.borrow() {
-                paint!(l, p);
-            }
+            repaint(ui);
+            page_tint(ui);
         }
-        UiMsg::Settings { bitrate, normalisation } => {
+        UiMsg::Settings { bitrate, normalisation, substitute } => {
+            w.set_substitute(substitute);
             w.set_bitrate(bitrate as i32);
             w.set_normalisation(normalisation);
         }
@@ -541,6 +733,10 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     win.set_version(env!("CARGO_PKG_VERSION").into());
     let rows = Rc::new(Rows::default());
     let cards = Rc::new(VecModel::default());
+    let library = Rc::new(Library::default());
+    let shortcuts = Rc::new(VecModel::default());
+    win.set_library(ModelRc::from(library.clone()));
+    win.set_shortcuts(ModelRc::from(shortcuts.clone()));
     win.set_rows(ModelRc::from(rows.clone()));
     win.set_cards(ModelRc::from(cards.clone()));
 
@@ -561,6 +757,9 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_set_theme, |n| Cmd::SetTheme(n.into()));
     on!(on_set_bitrate, |b| Cmd::SetBitrate(b as u16));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
+    on!(on_set_substitute, |v| Cmd::SetSubstitute(v));
+    on!(on_sort_by, |c| Cmd::Sort(c));
+    on!(on_wheel, |d| Cmd::VolumeStep(d));
     on!(on_set_device, |id| Cmd::SetDevice(id.into()));
     on!(on_login, | | Cmd::Login);
     on!(on_cancel_login, | | Cmd::CancelLogin);
@@ -571,8 +770,26 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             let _ = t.send(Cmd::Nav(p));
         }
     });
+    win.on_filter_themes(|f| {
+        with(|ui| {
+            *ui.filter.borrow_mut() = f.trim().into();
+            fill_themes(ui);
+        });
+    });
     let t = tx.clone();
     win.on_row_action(move |i, a| {
+        if let Some(what) = a.strip_prefix("copy-") {
+            with(|ui| {
+                let Some(track) = ui.rows.tracks.borrow().get(i as usize).cloned() else { return };
+                let text = match what {
+                    "link" => crate::ext::web_link(&track.uri).unwrap_or_default(),
+                    _ => format!("{} - {}", track.name, track.artist_line()),
+                };
+                ui.win.invoke_copy(text.into());
+                let _ = ui.tx.send(Cmd::Toast("Copiado".into()));
+            });
+            return;
+        }
         let a = match a.as_str() {
             "next" => RowAction::PlayNext,
             "queue" => RowAction::Enqueue,
@@ -609,6 +826,10 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             "now-artist" => Cmd::OpenCurrentArtist,
             "devices" => Cmd::RefreshDevices,
             "logout" => Cmd::Logout,
+            "sleep" => Cmd::Sleep,
+            "lyrics" => Cmd::Nav(Page::Lyrics),
+            "queue" => Cmd::Nav(Page::Queue),
+            "fetch-themes" => Cmd::FetchThemes,
             "full" => {
                 if let Some(w) = weak.upgrade() {
                     toggle_full(&w);
@@ -641,6 +862,14 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             win: win.clone_strong(),
             popup: RefCell::new(None),
             rows,
+            library,
+            shortcuts,
+            playlists: RefCell::default(),
+            plugins: RefCell::default(),
+            themes: RefCell::default(),
+            filter: RefCell::default(),
+            next_url: RefCell::default(),
+            now_color: Cell::new(None),
             cards,
             card_urls: RefCell::default(),
             page_url: RefCell::default(),

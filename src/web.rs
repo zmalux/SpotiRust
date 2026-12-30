@@ -146,7 +146,13 @@ pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
         .context("sem áudio AAC")?;
     let url = f["url"].as_str().context("sem endereço")?;
     let size: Option<u64> = f["contentLength"].as_str().and_then(|n| n.parse().ok());
-    let res = net::client().get(url).header("user-agent", VISION.agent).send().await?.error_for_status()?;
+    let mut req = net::client().get(url).header("user-agent", VISION.agent);
+    if let Some(n) = size {
+        // Pedindo a faixa inteira como intervalo ela vem em menos de um segundo; sem
+        // isso o YouTube entrega no ritmo da reprodução.
+        req = req.header("range", format!("bytes=0-{}", n.saturating_sub(1)));
+    }
+    let res = req.send().await?.error_for_status()?;
     w.expect(size.unwrap_or(0));
     let n = pour(res, w).await?;
     match size {

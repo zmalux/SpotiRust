@@ -8,6 +8,7 @@ mod engine;
 mod ext;
 mod images;
 mod lyrics;
+mod market;
 mod model;
 mod net;
 mod plugins;
