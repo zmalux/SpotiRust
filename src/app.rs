@@ -3,6 +3,7 @@
 
 use crate::{
     api::{Api, More, RemoteCmd},
+    clip,
     config::{Bookmark, Config},
     demo, engine,
     ext::{self, Source},
@@ -15,7 +16,8 @@ use crate::{
     theme::{self, Palette},
     wnp,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use rand::seq::SliceRandom;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -53,6 +55,7 @@ pub enum Page {
     Plugins,
     Themes,
     Settings,
+    Video,
 }
 
 impl Page {
@@ -60,6 +63,7 @@ impl Page {
         match self {
             Page::Login => "login",
             Page::Lyrics => "lyrics",
+            Page::Video => "video",
             Page::Plugins => "plugins",
             Page::Themes => "themes",
             Page::Settings => "settings",
@@ -78,6 +82,7 @@ impl Page {
             Page::Playlist(id) => format!("playlist:{id}"),
             Page::Album(_) | Page::Artist(_) => String::new(),
             Page::Lyrics => "lyrics".into(),
+            Page::Video => "video".into(),
             Page::Queue => "queue".into(),
             Page::NewReleases => "releases".into(),
             Page::Bookmarks => "bookmarks".into(),
@@ -95,6 +100,7 @@ impl Page {
             "external" => Page::External,
             "liked" => Page::Liked,
             "lyrics" => Page::Lyrics,
+            "video" => Page::Video,
             "queue" => Page::Queue,
             "releases" => Page::NewReleases,
             "bookmarks" => Page::Bookmarks,
@@ -194,6 +200,9 @@ pub enum Cmd {
     SetBitrate(u16),
     SetNormalisation(bool),
     SetSubstitute(bool),
+    SetAutoplay(bool),
+    /// Rádio da faixa atual.
+    Radio,
     /// Coluna: 1 título, 2 álbum, 3 duração.
     Sort(i32),
     Sleep,
@@ -213,9 +222,13 @@ pub enum Cmd {
     More(u64, Vec<TrackRef>),
     LikedState(String, bool),
     GotLyrics(String, Option<Lyrics>),
+    /// Faixas parecidas com a que tem este endereço.
+    Related(String, Result<Vec<TrackRef>>),
+    /// O vídeo do YouTube que serve de clipe para a faixa.
+    ClipFound(String, Result<String>),
+    ClipFailed(u64, String),
     Remote(u64, Result<RemoteState>),
     Devices(Result<Vec<Device>>),
-    OpenPage(Page),
     Wnp(wnp::Command),
     Toast(String),
 }
@@ -238,13 +251,16 @@ pub enum UiMsg {
     Plugins(Vec<(&'static plugins::Info, bool)>),
     Themes(Vec<(String, Palette)>, String),
     Theme(Palette),
-    Settings { bitrate: u16, normalisation: bool, substitute: bool },
+    Settings { bitrate: u16, normalisation: bool, substitute: bool, autoplay: bool },
     Rows(Vec<TrackRef>, i32),
     Stats(String),
     UpNext(Option<TrackRef>),
     /// A faixa atual do Spotify está saindo pelo YouTube.
     Outside(bool),
     Sleep(String),
+    /// Texto no lugar do vídeo; vazio quando a imagem está vindo.
+    VideoStatus(String),
+    Frame(clip::Frame),
     ThemesBusy(bool),
     Devices(Vec<Device>, String),
     Toast(String),
@@ -326,6 +342,17 @@ pub struct App {
     unsorted: Vec<TrackRef>,
     sleep: Sleep,
     sleep_text: String,
+    /// A fila atual é uma rádio e se completa sozinha.
+    radio: bool,
+    /// A fila acabou antes de as parecidas chegarem.
+    ran_out: bool,
+    /// Faixa que está servindo de base para buscar parecidas.
+    related_for: String,
+    clock: Arc<clip::Clock>,
+    clip: Option<clip::Clip>,
+    clip_gen: u64,
+    /// Faixa de outro serviço tocando com o áudio do clipe, e o vídeo dela.
+    clip_id: Option<(String, String)>,
     wnp_tx: watch::Sender<wnp::Status>,
     wnp_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -347,6 +374,13 @@ impl App {
             unsorted: vec![],
             sleep: Sleep::Off,
             sleep_text: String::new(),
+            radio: false,
+            ran_out: false,
+            related_for: String::new(),
+            clock: Default::default(),
+            clip: None,
+            clip_gen: 0,
+            clip_id: None,
             api: None,
             dir,
             cfg,
@@ -489,7 +523,7 @@ impl App {
             Cmd::Engine(..) => {}
 
             Cmd::Nav(Page::Search(q, _)) => self.go(Page::Search(q, self.source)),
-            Cmd::Nav(p) | Cmd::OpenPage(p) => self.go(p),
+            Cmd::Nav(p) => self.go(p),
             Cmd::Search(q) => {
                 let q = ext::clean(&q);
                 if let Some(src) = ext::source_of_link(&q) {
@@ -548,6 +582,7 @@ impl App {
                 self.queue.set_shuffle(shuffle);
                 self.send_modes();
                 self.queue_gen = self.page_gen;
+                self.radio = false;
                 let t = self.queue.load(self.tracks.clone(), None);
                 self.play_from(t, false);
             }
@@ -674,8 +709,22 @@ impl App {
                     self.cfg.refused_at = 0;
                 }
                 self.save();
-                self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: on });
+                self.send_settings();
             }
+            Cmd::SetAutoplay(on) => {
+                self.cfg.autoplay = on;
+                self.save();
+                self.send_settings();
+                self.top_up();
+            }
+            Cmd::Radio => self.start_radio(),
+            Cmd::Related(uri, r) => self.related(uri, r),
+            Cmd::ClipFound(uri, r) => self.clip_found(uri, r),
+            Cmd::ClipFailed(g, e) if g == self.clip_gen => {
+                self.clip = None;
+                self.send(UiMsg::VideoStatus(format!("O vídeo não abriu: {e}")));
+            }
+            Cmd::ClipFailed(..) => {}
             Cmd::Sort(col) => self.sort_by(col),
             Cmd::Sleep => self.cycle_sleep(),
             Cmd::FetchThemes => {
@@ -751,7 +800,7 @@ impl App {
         self.apply_theme();
         self.send_modes();
         self.send_plugins();
-        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: self.cfg.substitute });
+        self.send_settings();
         self.toggle_wnp();
         if self.is_demo() {
             self.playlists = demo::playlists();
@@ -883,7 +932,7 @@ impl App {
     /// Bitrate e normalização só valem num player novo.
     fn audio_changed(&mut self) {
         self.save();
-        self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: self.cfg.substitute });
+        self.send_settings();
         if self.local.is_some() {
             self.pos_ms = self.position();
             self.pos_at = Instant::now();
@@ -931,6 +980,7 @@ impl App {
         let wait = data.is_none() && self.page.view() == "browse";
         self.tracks = data.as_ref().map(|d| d.tracks.clone()).unwrap_or_default();
         self.send_page(data);
+        self.sync_clip();
         self.send(UiMsg::Loading(wait));
         match self.page {
             Page::Themes => self.send(UiMsg::Themes(self.themes.clone(), self.cfg.theme.clone())),
@@ -1056,7 +1106,10 @@ impl App {
             self.send_sleep();
             return self.stop();
         }
+        self.ran_out = false;
         let t = self.queue.next(true);
+        // Com as parecidas a caminho, `related` continua daqui.
+        self.ran_out = t.is_none() && !self.related_for.is_empty();
         self.play_from(t, false);
     }
 
@@ -1158,7 +1211,11 @@ impl App {
 
     /// A faixa vem de fora do Spotify, por origem ou por recusa.
     fn opens_outside(&self, t: &Track) -> bool {
-        Source::of(&t.uri) != Source::Spotify || (self.cfg.substitute && (self.key_refused || t.uri == self.failed_uri))
+        Source::of(&t.uri) != Source::Spotify || self.clip_of(&t.uri).is_some() || (self.cfg.substitute && (self.key_refused || t.uri == self.failed_uri))
+    }
+
+    fn clip_of(&self, uri: &str) -> Option<&str> {
+        self.clip_id.as_ref().filter(|(u, _)| u == uri).map(|(_, id)| id.as_str())
     }
 
     /// Player que está com a faixa atual: `play`, `pause`, `seek`.
@@ -1196,10 +1253,11 @@ impl App {
 
     fn fetch_ext(&mut self, t: TrackRef) {
         self.ext_fetching = Some(t.uri.clone());
+        let clip = self.clip_of(&t.uri).map(|id| format!("youtube:{id}"));
         let (home, tx) = (self.dir.clone(), self.tx.clone());
         tokio::spawn(async move {
             let notify: Arc<ext::Notify> = Arc::new(notifier(&tx));
-            let work = ext::open(&home, notify.clone(), &t);
+            let work = ext::open(&home, notify.clone(), &t, clip);
             tokio::pin!(work);
             let r = match tokio::time::timeout(Duration::from_secs(3), &mut work).await {
                 Ok(r) => r,
@@ -1259,6 +1317,7 @@ impl App {
             Page::Bookmarks => {
                 if let Some(b) = self.cfg.bookmarks.get(i).cloned() {
                     self.queue_gen = 0;
+                    self.radio = false;
                     self.queue.load(vec![Arc::new(b.track)], Some(0));
                     self.begin(b.position_ms);
                 }
@@ -1273,6 +1332,7 @@ impl App {
             _ => {
                 if i < self.tracks.len() {
                     self.queue_gen = self.page_gen;
+                    self.radio = false;
                     self.queue.load(self.tracks.clone(), Some(i));
                     self.begin(0);
                 }
@@ -1333,10 +1393,13 @@ impl App {
     /// Começa a faixa atual da fila.
     fn begin(&mut self, pos: u32) {
         self.looped = Loop::default();
+        self.ran_out = false;
         self.playing = true;
         self.track_changed();
         self.load_current(pos);
         self.refresh_queue_page();
+        self.top_up();
+        self.sync_clip();
     }
 
     /// Entrega a faixa atual à saída escolhida.
@@ -1382,8 +1445,144 @@ impl App {
         self.send_progress();
     }
 
+    fn send_settings(&self) {
+        let c = &self.cfg;
+        self.send(UiMsg::Settings { bitrate: c.bitrate, normalisation: c.normalisation, substitute: c.substitute, autoplay: c.autoplay });
+    }
+
+    // Rádio
+
+    fn start_radio(&mut self) {
+        if self.is_demo() {
+            return self.toast("A rádio não funciona na demonstração.");
+        }
+        if self.queue.current().is_none() {
+            return self.toast("Toque uma música para criar a rádio dela.");
+        }
+        self.radio = true;
+        self.queue_gen = 0;
+        self.queue.keep_current();
+        if self.queue.repeat == Repeat::All {
+            self.queue.repeat = Repeat::Off;
+        }
+        self.send_modes();
+        self.toast("Rádio ligada: a seguir, músicas parecidas com esta");
+        self.top_up();
+    }
+
+    /// Quando a fila está no fim, busca músicas parecidas com a atual.
+    fn top_up(&mut self) {
+        let wanted = self.radio || (self.cfg.autoplay && self.queue.repeat == Repeat::Off);
+        if !wanted || self.is_demo() || !self.queue.upcoming(1).is_empty() {
+            return;
+        }
+        let Some(t) = self.queue.current().cloned() else { return };
+        if self.related_for == t.uri {
+            return;
+        }
+        self.related_for = t.uri.clone();
+        let (tx, api, session) = (self.tx.clone(), self.api.clone(), self.local.as_ref().map(|l| l.session()));
+        tokio::spawn(async move {
+            let r = related(api, session, &t).await;
+            let _ = tx.send(Cmd::Related(t.uri.clone(), r));
+        });
+    }
+
+    fn related(&mut self, uri: String, r: Result<Vec<TrackRef>>) {
+        if self.related_for == uri {
+            self.related_for.clear();
+        }
+        // Outra lista pode ter começado durante a busca.
+        if self.queue.current().is_none_or(|t| t.uri != uri) || !self.queue.upcoming(1).is_empty() {
+            return self.top_up();
+        }
+        let mut list = match r {
+            Ok(l) => l,
+            Err(e) => {
+                log::warn!("músicas parecidas: {e:#}");
+                vec![]
+            }
+        };
+        list.retain(|t| !self.queue.contains(&t.uri) && self.skip_reason(t).is_none());
+        if list.is_empty() {
+            if self.radio {
+                self.radio = false;
+                self.toast("Não achei músicas parecidas com esta.");
+            }
+            return;
+        }
+        list.shuffle(&mut rand::rng());
+        self.queue.extend(list);
+        self.send(UiMsg::UpNext(self.queue.upcoming(1).first().cloned()));
+        self.refresh_queue_page();
+        // A música acabou enquanto as parecidas ainda vinham.
+        if self.ran_out {
+            self.finished();
+        }
+    }
+
+    // Videoclipe
+
+    /// Liga ou desliga a imagem conforme a página aberta e a faixa atual.
+    fn sync_clip(&mut self) {
+        self.clip = None;
+        self.clip_gen += 1;
+        if self.page != Page::Video {
+            return;
+        }
+        let Some(t) = self.queue.current().cloned() else {
+            return self.send(UiMsg::VideoStatus("Toque uma música para ver o clipe.".into()));
+        };
+        #[cfg(debug_assertions)]
+        let file = std::env::var("SPOTIRUST_CLIP").ok().filter(|_| self.is_demo()).map(|f| format!("file:{f}"));
+        #[cfg(not(debug_assertions))]
+        let file = None;
+        if file.is_none() && !matches!(self.output, Output::Local) {
+            return self.send(UiMsg::VideoStatus("O clipe só abre com a música tocando neste computador.".into()));
+        }
+        self.send(UiMsg::VideoStatus("Procurando o clipe…".into()));
+        let id = file.or_else(|| t.uri.strip_prefix("youtube:").or(self.clip_of(&t.uri)).map(String::from));
+        if let Some(id) = id {
+            let (g, tx, ui) = (self.clip_gen, self.tx.clone(), self.ui.clone());
+            let show = move |f| ui(UiMsg::Frame(f));
+            self.clip = Some(clip::play(id, self.clock.clone(), show, move |e| drop(tx.send(Cmd::ClipFailed(g, e)))));
+            return;
+        }
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let r = crate::web::yt_clip(&t).await;
+            let _ = tx.send(Cmd::ClipFound(t.uri.clone(), r));
+        });
+    }
+
+    fn clip_found(&mut self, uri: String, r: Result<String>) {
+        if self.page != Page::Video || self.queue.current().is_none_or(|t| t.uri != uri) {
+            return;
+        }
+        match r {
+            Ok(id) => {
+                // O clipe pode ter outra edição, então o som passa a ser o dele.
+                let pos = self.position();
+                self.clip_id = Some((uri.clone(), id));
+                self.ext_cache.retain(|(u, _)| *u != uri);
+                self.ext_fetching = None;
+                if self.playing {
+                    self.load_current(pos);
+                } else {
+                    self.loaded = false;
+                    self.set_position(pos);
+                }
+                self.sync_clip();
+            }
+            Err(e) => self.send(UiMsg::VideoStatus(format!("{e:#}"))),
+        }
+    }
+
     fn track_changed(&mut self) {
         let t = self.queue.current().cloned();
+        if self.clip_id.as_ref().is_some_and(|(u, _)| t.as_ref().is_none_or(|t| t.uri != *u)) {
+            self.clip_id = None;
+        }
         self.send(UiMsg::Now(t.clone()));
         self.send(UiMsg::UpNext(self.queue.upcoming(1).first().cloned()));
         self.send_loop();
@@ -1748,9 +1947,6 @@ impl App {
                     self.go(p);
                 }
             }
-            RowAction::Radio if Source::of(&t.uri) != Source::Spotify => {
-                self.toast("A rádio só funciona com músicas do Spotify.");
-            }
             RowAction::OpenSite => {
                 if let Some(u) = ext::web_link(&t.uri).filter(|_| !self.is_demo())
                     && let Err(e) = crate::guard::open_url(&u)
@@ -1759,19 +1955,13 @@ impl App {
                 }
             }
             RowAction::Radio => {
-                let Some(s) = self.local.as_ref().map(|l| l.session()) else {
-                    return self.toast("A rádio precisa do player local conectado.");
-                };
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(match engine::radio(&s, &t.uri).await {
-                        Ok(uri) => match Page::from_uri(&uri) {
-                            Some(p) => Cmd::OpenPage(p),
-                            None => Cmd::Toast("Rádio indisponível para esta faixa.".into()),
-                        },
-                        Err(e) => Cmd::Toast(format!("Rádio: {e:#}")),
-                    });
-                });
+                if self.is_demo() {
+                    return self.start_radio();
+                }
+                self.queue_gen = 0;
+                self.queue.load(vec![t], Some(0));
+                self.begin(0);
+                self.start_radio();
             }
             RowAction::TrashSong if self.plugin("trashbin") => self.trash(t.uri.clone(), t.name.clone()),
             RowAction::TrashArtist if self.plugin("trashbin") => {
@@ -1860,6 +2050,7 @@ impl App {
     }
 
     fn send_progress(&self) {
+        self.clock.set(self.position(), self.playing && self.loaded);
         self.send(UiMsg::Progress {
             playing: self.playing,
             position_ms: self.position(),
@@ -1930,6 +2121,30 @@ fn local_hour() -> u16 {
 fn notifier(tx: &mpsc::UnboundedSender<Cmd>) -> impl Fn(&str) + Send + Sync + 'static {
     let tx = tx.clone();
     move |m| drop(tx.send(Cmd::Toast(m.into())))
+}
+
+/// Músicas parecidas: a rádio do Spotify para as de lá, senão a do próprio serviço.
+async fn related(api: Option<Api>, session: Option<librespot_core::Session>, t: &Track) -> Result<Vec<TrackRef>> {
+    let id = match Source::of(&t.uri) {
+        Source::YouTube => t.uri.trim_start_matches("youtube:").to_string(),
+        Source::SoundCloud => return crate::web::sc_related(t.uri.trim_start_matches("soundcloud:")).await,
+        Source::Spotify => {
+            if let (Some(api), Some(s)) = (api, session) {
+                let r = async {
+                    let uri = engine::radio(&s, &t.uri).await?;
+                    let id = split_uri(&uri).context("rádio sem lista")?.1.to_string();
+                    anyhow::Ok(api.playlist(&id).await?.1)
+                };
+                match r.await {
+                    Ok(l) if l.len() > 1 => return Ok(l),
+                    Ok(_) => {}
+                    Err(e) => log::info!("rádio do Spotify: {e:#}"),
+                }
+            }
+            crate::web::yt_match(t).await?
+        }
+    };
+    crate::web::yt_related(&id).await
 }
 
 async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
@@ -2268,6 +2483,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn radio_continues_with_similar_songs() {
+        let mut r = Rig::new("radio");
+        r.app.queue.load(vec![outside("a"), outside("b")], Some(0));
+        r.app.radio = true;
+        r.app.queue.keep_current();
+        // Resposta de uma faixa que já passou não entra.
+        r.app.handle(Cmd::Related("youtube:z".into(), Ok(vec![outside("q")])));
+        assert!(r.app.queue.upcoming(1).is_empty());
+        // Repetidas e na lixeira ficam de fora.
+        r.app.cfg.trash.insert(outside("d").uri.clone(), "d".into());
+        let uri = outside("a").uri.clone();
+        r.app.handle(Cmd::Related(uri, Ok(vec![outside("a"), outside("c"), outside("d")])));
+        assert_eq!(r.app.queue.upcoming(5).iter().map(|t| t.uri.clone()).collect::<Vec<_>>(), [outside("c").uri.clone()]);
+        // Se a música acabou esperando, a primeira que chega começa.
+        r.app.handle(Cmd::Next);
+        r.app.related_for = outside("c").uri.clone();
+        r.app.finished();
+        assert!(!r.app.playing);
+        r.app.handle(Cmd::Related(outside("c").uri.clone(), Ok(vec![outside("e")])));
+        assert_eq!((r.current(), r.app.playing), (outside("e").uri.clone(), true));
+    }
+
+    #[tokio::test]
+    async fn clip_audio_replaces_the_song_only_while_it_plays() {
+        let mut r = Rig::new("clip");
+        r.app.queue.load(vec![demo::track(0), demo::track(1)], Some(0));
+        r.app.begin(0);
+        let uri = r.current();
+        r.app.handle(Cmd::ClipFound(uri.clone(), Ok("AAAAAAAAAAA".into())));
+        assert_eq!(r.app.clip_of(&uri), None, "fora da página o clipe não entra");
+        r.app.handle(Cmd::Nav(Page::Video));
+        r.app.handle(Cmd::ClipFound(uri.clone(), Ok("AAAAAAAAAAA".into())));
+        assert_eq!(r.app.clip_of(&uri), Some("AAAAAAAAAAA"));
+        r.app.handle(Cmd::Next);
+        assert!(r.app.clip_id.is_none());
+    }
+
+    #[tokio::test]
     async fn refused_songs_open_outside() {
         let mut r = Rig::new("refused");
         r.app.queue.load(vec![demo::track(0), demo::track(1)], Some(0));
@@ -2289,5 +2542,19 @@ mod tests {
         assert_eq!(r.app.page, Page::Search("https://soundcloud.com/a/b".into(), Source::SoundCloud));
         r.app.handle(Cmd::SetSource(Source::Spotify));
         assert!(matches!(r.app.page, Page::Search(_, Source::Spotify)));
+    }
+
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_related() {
+        let song = |uri: &str| Track { uri: uri.into(), name: "Envolver".into(), artists: vec![ArtistRef { name: "Anitta".into(), uri: String::new() }], duration_ms: 194_000, ..Default::default() };
+        let mut found = vec![song("spotify:track:x"), song("youtube:hFCjGiawJi4"), song("youtube:C0-t8qNHsNI")];
+        found.push((*crate::web::sc_search("lofi").await.unwrap()[0]).clone());
+        for t in found {
+            let l = related(None, None, &t).await.unwrap();
+            println!("{}: {} parecidas, como {:?}", t.uri, l.len(), l.iter().take(3).map(|t| format!("{} ({})", t.name, format_ms(t.duration_ms))).collect::<Vec<_>>());
+            assert!(l.len() > 3);
+        }
+        println!("clipe: {}", crate::web::yt_clip(&song("spotify:track:x")).await.unwrap());
     }
 }

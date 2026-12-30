@@ -62,6 +62,18 @@ impl Queue {
         self.current.clone()
     }
 
+    /// Esquece o resto da fila sem interromper a faixa atual.
+    pub fn keep_current(&mut self) {
+        self.items = self.current.iter().cloned().collect();
+        self.order = (0..self.items.len()).collect();
+        self.pos = 0;
+        self.manual.clear();
+    }
+
+    pub fn contains(&self, uri: &str) -> bool {
+        self.items.iter().chain(&self.manual).any(|t| t.uri == uri)
+    }
+
     /// Acrescenta faixas de um contexto que ainda está carregando.
     pub fn extend(&mut self, more: Vec<TrackRef>) {
         let from = self.items.len();

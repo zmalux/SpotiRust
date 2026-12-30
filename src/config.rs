@@ -23,6 +23,8 @@ pub struct Config {
     pub normalisation: bool,
     /// Toca pelo YouTube o que o Spotify recusar.
     pub substitute: bool,
+    /// No fim da fila, continua com músicas parecidas.
+    pub autoplay: bool,
     /// Quando o Spotify recusou o áudio pela última vez, em segundos desde 1970.
     pub refused_at: u64,
     pub plugins: BTreeMap<String, bool>,
@@ -41,6 +43,7 @@ impl Default for Config {
             bitrate: 320,
             normalisation: true,
             substitute: true,
+            autoplay: true,
             refused_at: 0,
             plugins: BTreeMap::new(),
             bookmarks: vec![],

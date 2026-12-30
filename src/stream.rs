@@ -72,8 +72,8 @@ impl Audio {
         }
     }
 
-    pub fn reader(self: &Arc<Self>, stop: Arc<AtomicBool>) -> Reader {
-        Reader { audio: self.clone(), pos: 0, stop }
+    pub fn reader(self: &Arc<Self>, stop: Arc<AtomicBool>, whole: bool) -> Reader {
+        Reader { audio: self.clone(), pos: 0, stop, whole }
     }
 }
 
@@ -90,6 +90,10 @@ impl Writer {
     /// Ninguém mais espera por este áudio.
     pub fn abandoned(&self) -> bool {
         self.0.strong_count() == 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.upgrade().is_none_or(|a| a.buf.lock().unwrap().data.is_empty())
     }
 
     /// Reserva o tamanho exato, para o buffer não crescer além do arquivo.
@@ -142,6 +146,7 @@ pub struct Reader {
     audio: AudioRef,
     pos: usize,
     stop: Arc<AtomicBool>,
+    whole: bool,
 }
 
 impl Read for Reader {
@@ -173,6 +178,15 @@ impl Seek for Reader {
     }
 }
 
+impl symphonia::core::io::MediaSource for Reader {
+    fn is_seekable(&self) -> bool {
+        self.whole
+    }
+    fn byte_len(&self) -> Option<u64> {
+        self.whole.then(|| self.audio.len() as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,7 +194,7 @@ mod tests {
     #[tokio::test]
     async fn reader_waits_for_the_download() {
         let (a, w) = channel();
-        let r = a.reader(Default::default());
+        let r = a.reader(Default::default(), false);
         let t = std::thread::spawn(move || {
             let mut v = vec![];
             let mut r = r;

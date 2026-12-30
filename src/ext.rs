@@ -4,14 +4,15 @@
 //! O áudio fica na memória enquanto toca e nunca vai para o disco.
 
 use crate::{
+    decode::Song,
     engine::Event,
     model::*,
-    stream::{self, AudioRef, Reader, Writer},
+    stream::{self, AudioRef, Writer},
     tools::{self, Tools},
     web,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
+use rodio::{OutputStream, OutputStreamBuilder, Sink};
 use serde_json::Value;
 use std::{
     path::Path,
@@ -276,8 +277,10 @@ async fn list(home: &Path, notify: &Notify, source: Source, target: &str, is_lin
 
 /// Abre o áudio de uma faixa e devolve assim que houver o bastante para tocar. Uma faixa
 /// do Spotify abre pela gravação correspondente no YouTube.
-pub async fn open(home: &Path, notify: Arc<Notify>, t: &TrackRef) -> Result<AudioRef> {
+/// `clip` é o vídeo escolhido no lugar da faixa, como `youtube:ID`.
+pub async fn open(home: &Path, notify: Arc<Notify>, t: &TrackRef, clip: Option<String>) -> Result<AudioRef> {
     let uri = match Source::of(&t.uri) {
+        _ if clip.is_some() => clip.unwrap_or_default(),
         Source::Spotify => format!("youtube:{}", web::yt_match(t).await?),
         _ => t.uri.clone(),
     };
@@ -286,7 +289,14 @@ pub async fn open(home: &Path, notify: Arc<Notify>, t: &TrackRef) -> Result<Audi
     let home = home.to_path_buf();
     tokio::spawn(async move {
         let fast = match uri.split_once(':') {
-            Some(("youtube", id)) => web::yt_pour(id, &w).await,
+            Some(("youtube", id)) => match web::yt_pour(id, &w).await {
+                // Uma recusa passageira custa menos que abrir o yt-dlp.
+                Err(e) if w.is_empty() && !w.abandoned() => {
+                    log::info!("nova tentativa: {e:#}");
+                    web::yt_pour(id, &w).await
+                }
+                r => r,
+            },
             _ => web::sc_pour(&url, &w).await,
         };
         let r = match fast {
@@ -315,13 +325,10 @@ async fn resume(home: &Path, notify: &Notify, url: &str, w: &Writer) -> Result<(
 
 /// Só depois de baixar tudo dá para pular dentro da faixa: antes disso o decodificador
 /// procuraria o fim do arquivo e travaria esperando o download.
-fn decode(audio: &AudioRef, stop: &Arc<AtomicBool>) -> Result<(Decoder<Reader>, bool)> {
+fn decode(audio: &AudioRef, stop: &Arc<AtomicBool>) -> Result<(Song, bool)> {
     let whole = audio.is_done();
-    let mut b = Decoder::builder().with_data(audio.reader(stop.clone())).with_seekable(whole);
-    if whole {
-        b = b.with_byte_len(audio.len() as u64);
-    }
-    Ok((b.build().context("formato de áudio não reconhecido")?, whole))
+    let song = Song::open(audio.reader(stop.clone(), whole)).context("formato de áudio não reconhecido")?;
+    Ok((song, whole))
 }
 
 enum Msg {
@@ -380,8 +387,9 @@ struct Playing {
     sink: Sink,
     /// O arquivo já estava completo quando o decodificador abriu.
     whole: bool,
-    /// Posição pedida que ainda depende do fim do download.
-    wanted: Option<u32>,
+    /// Posição pedida que ainda depende do fim do download, e se é para tocar ao chegar.
+    /// Até lá fica em silêncio: o som antigo com a barra no lugar novo confunde.
+    wanted: Option<(u32, bool)>,
     stop: Arc<AtomicBool>,
     _out: OutputStream,
 }
@@ -402,9 +410,6 @@ impl Playing {
         let sink = Sink::connect_new(out.mixer());
         sink.set_volume(gain(volume));
         let mut p = Playing { id, audio, sink, whole, wanted: None, stop, _out: out };
-        if pos > 0 && !whole {
-            p.sink.pause();
-        }
         p.sink.append(source);
         if pos > 0 {
             p.seek(pos);
@@ -414,7 +419,9 @@ impl Playing {
 
     fn seek(&mut self, ms: u32) {
         if !self.whole {
-            self.wanted = Some(ms);
+            let play = self.wanted.map_or(!self.sink.is_paused(), |w| w.1);
+            self.sink.pause();
+            self.wanted = Some((ms, play));
         } else if let Err(e) = self.sink.try_seek(Duration::from_millis(ms as u64)) {
             log::warn!("busca na faixa: {e}");
         }
@@ -465,24 +472,32 @@ fn output_loop(rx: mpsc::Receiver<Msg>, mut volume: f32, on_event: impl Fn(Event
             }
             Some(m) => {
                 if let Some(p) = &mut now {
-                    match m {
-                        Msg::Play => p.sink.play(),
-                        Msg::Pause => p.sink.pause(),
-                        Msg::Seek(ms) => p.seek(ms),
+                    match (m, &mut p.wanted) {
+                        (Msg::Play, Some(w)) => w.1 = true,
+                        (Msg::Pause, Some(w)) => w.1 = false,
+                        (Msg::Play, None) => p.sink.play(),
+                        (Msg::Pause, None) => p.sink.pause(),
+                        (Msg::Seek(ms), _) => p.seek(ms),
                         _ => {}
                     }
-                    let pos = p.wanted.unwrap_or(p.sink.get_pos().as_millis() as u32);
-                    let paused = p.sink.is_paused() && p.wanted.is_none();
-                    on_event(if paused { Event::Paused(pos) } else { Event::Playing(pos) });
+                    let (pos, play) = p.wanted.unwrap_or((p.sink.get_pos().as_millis() as u32, !p.sink.is_paused()));
+                    on_event(if play { Event::Playing(pos) } else { Event::Paused(pos) });
                 }
             }
             None => {
                 ticks += 1;
                 let Some(p) = &now else { continue };
-                if let Some(ms) = p.wanted {
+                if let Some((ms, play)) = p.wanted {
                     if p.audio.is_done() {
                         let (id, audio) = (p.id, p.audio.clone());
                         open(&mut now, id, audio, ms, volume);
+                        if let Some(p) = now.as_ref().filter(|_| !play) {
+                            p.sink.pause();
+                            on_event(Event::Paused(ms));
+                        }
+                    } else if play && ticks.is_multiple_of(5) {
+                        // Segura a barra no ponto pedido até o som chegar lá.
+                        on_event(Event::Playing(ms));
                     }
                 } else if p.sink.empty() {
                     let e = if p.audio.failed() { Event::Unavailable(p.id) } else { Event::Ended(p.id) };
@@ -557,6 +572,20 @@ mod tests {
         assert!(decode(&stream::Audio::whole(b"nada"), &Default::default()).is_err());
     }
 
+    /// O tom muda a cada 2 s, então a frequência diz onde o som está de verdade. O cabeçalho
+    /// deste arquivo não informa a duração, como nos do YouTube.
+    #[test]
+    fn seeking_moves_the_sound() {
+        let (mut d, _) = decode(&stream::Audio::whole(include_bytes!("../tests/fixtures/steps.m4a")), &Default::default()).unwrap();
+        for s in [7u64, 1, 11, 5] {
+            d.try_seek(Duration::from_millis(s * 1000 + 100)).unwrap();
+            let v: Vec<f32> = d.by_ref().take(8000).collect();
+            let hz = v.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * 22_050.0 / 8000.0;
+            let want = (400 + 400 * (s / 2)) as f32;
+            assert!((hz - want).abs() < 25.0, "{s} s: {hz} Hz no lugar de {want}");
+        }
+    }
+
     /// Começa a decodificar com metade do arquivo e termina quando o resto chega.
     #[test]
     fn plays_while_downloading() {
@@ -599,13 +628,14 @@ mod tests {
 
     /// Busca e baixa uma música de verdade em cada serviço.
     async fn live(source: Source, q: &str) {
+        crate::engine::init_logging();
         let home = std::env::temp_dir().join(format!("spotirust-live-{}-{}", source.name(), std::process::id()));
         let t0 = std::time::Instant::now();
         let (_, t) = search(&home, &|m| println!("{m}"), source, q).await.unwrap();
         println!("{}: {} resultados em {:?}", source.name(), t.len(), t0.elapsed());
         let t0 = std::time::Instant::now();
         let song = t.iter().find(|t| (60_000..400_000).contains(&t.duration_ms)).unwrap();
-        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), song).await.unwrap();
+        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), song, None).await.unwrap();
         println!("{}: pronta para tocar em {:?} ({} KB)", source.name(), t0.elapsed(), audio.len() / 1024);
         assert!(decode(&audio, &Default::default()).unwrap().0.take(200_000).any(|s| s.abs() > 0.01));
         while !audio.is_done() {
@@ -646,7 +676,7 @@ mod tests {
             ..Default::default()
         });
         let t0 = std::time::Instant::now();
-        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), &t).await.unwrap();
+        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), &t, None).await.unwrap();
         let (tx, rx) = mpsc::channel();
         let p = Player::new(0.0, move |e| drop(tx.send(e)));
         p.load(1, audio, 0);
@@ -670,6 +700,46 @@ mod tests {
         println!("dois segundos depois de pular para 1:00: {at} ms");
         assert!((61_000..64_500).contains(&at));
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Uma faixa longa precisa chegar inteira logo, senão pular nela fica esperando.
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_long_song() {
+        for id in ["frdBb9Slu1A", "inmtIsvuLQ0"] {
+            let (audio, w) = stream::channel();
+            let t0 = std::time::Instant::now();
+            web::yt_pour(id, &w).await.unwrap();
+            w.finish(Ok(()));
+            let down = t0.elapsed();
+            let (mut song, _) = decode(&audio, &Default::default()).unwrap();
+            let start: Vec<f32> = song.by_ref().take(20_000).collect();
+            let t0 = std::time::Instant::now();
+            song.try_seek(Duration::from_secs(600)).unwrap();
+            let there: Vec<f32> = song.take(20_000).collect();
+            println!("{id}: {} KB em {down:?}; pulo para 10:00 em {:?}", audio.len() / 1024, t0.elapsed());
+            assert!(there.len() == 20_000 && there != start);
+        }
+    }
+
+    /// Quantos resultados comuns tocam pelo caminho rápido, e o motivo dos que não tocam.
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_fast_path() {
+        let (mut ok, mut all) = (0, 0);
+        for q in ["jazz piano", "anitta envolver", "queen bohemian rhapsody", "lofi"] {
+            let found = web::yt_search(q).await.unwrap();
+            for t in found.iter().filter(|t| (60_000..400_000).contains(&t.duration_ms)).take(4) {
+                let (audio, w) = stream::channel();
+                let t0 = std::time::Instant::now();
+                let r = web::yt_pour(t.uri.split_once(':').unwrap().1, &w).await;
+                all += 1;
+                ok += r.is_ok() as u32;
+                println!("{:?} {} KB {} {}", t0.elapsed(), audio.len() / 1024, t.uri, r.err().map_or("ok".into(), |e| format!("{e:#}")));
+            }
+        }
+        println!("{ok} de {all}");
+        assert!(ok * 4 >= all * 3);
     }
 
     /// Uma faixa do Spotify encontrada no YouTube.

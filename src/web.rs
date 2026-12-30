@@ -6,7 +6,7 @@ use crate::{
     net,
     stream::Writer,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::iter};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -14,6 +14,10 @@ use tokio::sync::Mutex;
 
 const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const WAIT: Duration = Duration::from_secs(12);
+/// Quanto de áudio pedir por vez.
+const PIECE: u64 = 2 << 20;
+/// Um trecho de poucos segundos em 720p fica bem abaixo disto.
+const MAX_PART: u64 = 16 << 20;
 
 /// O áudio só vem dos servidores conhecidos, mesmo que uma resposta indique outro.
 fn from_host(url: &str, hosts: &[&str]) -> Result<reqwest::Url> {
@@ -142,7 +146,8 @@ async fn visitor() -> Result<String> {
     Ok(id)
 }
 
-pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
+/// Endereços de áudio e vídeo prontos para baixar.
+async fn yt_player(id: &str) -> Result<Value> {
     let vis = visitor().await?;
     let body = json!({"videoId": id, "contentCheckOk": true, "racyCheckOk": true});
     let v = innertube(&VISION, "player", body, Some(&vis)).await?;
@@ -151,27 +156,154 @@ pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
         *VISITOR.lock().await = None;
         bail!("YouTube: {}", state["reason"].as_str().unwrap_or("vídeo indisponível"));
     }
-    let f = v["streamingData"]["adaptiveFormats"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["itag"] == 140 && f["url"].is_string())
-        .context("sem áudio AAC")?;
+    Ok(v)
+}
+
+/// Imagem de um vídeo, baixada por trechos.
+pub struct Video {
+    url: reqwest::Url,
+    /// Onde termina o índice.
+    pub head: u64,
+}
+
+impl Video {
+    pub async fn part(&self, at: u64, size: u64) -> Result<Vec<u8>> {
+        ensure!(size > 0 && size <= MAX_PART, "trecho de vídeo grande demais");
+        let res = net::client()
+            .get(self.url.clone())
+            .header("user-agent", VISION.agent)
+            .header("range", format!("bytes={at}-{}", at + size - 1))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
+        ensure!(res.status().as_u16() == 206, "o servidor ignorou o trecho pedido");
+        let b = res.bytes().await?;
+        ensure!(b.len() as u64 == size, "trecho de vídeo cortado");
+        Ok(b.into())
+    }
+}
+
+pub async fn yt_video(id: &str) -> Result<Video> {
+    let v = yt_player(id).await?;
+    let f = picture(&v["streamingData"]["adaptiveFormats"]).context("este vídeo não tem imagem em H.264")?;
+    Ok(Video {
+        url: from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])?,
+        head: f["indexRange"]["end"].as_str().and_then(|n| n.parse::<u64>().ok()).context("vídeo sem índice")? + 1,
+    })
+}
+
+/// O melhor H.264 até 720p e 30 quadros.
+fn picture(formats: &Value) -> Option<&Value> {
+    formats
+        .as_array()?
+        .iter()
+        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
+        .filter(|f| f["url"].is_string() && f["indexRange"]["end"].is_string())
+        .filter(|f| {
+            let side = f["width"].as_u64().unwrap_or(0).min(f["height"].as_u64().unwrap_or(0));
+            (1..=720).contains(&side) && f["fps"].as_u64().unwrap_or(30) <= 30
+        })
+        .max_by_key(|f| f["width"].as_u64().unwrap_or(0) * f["height"].as_u64().unwrap_or(0))
+}
+
+/// O videoclipe de uma faixa de outro serviço.
+pub async fn yt_clip(t: &Track) -> Result<String> {
+    let q = format!("{} {} clipe oficial", t.artist_line().replace(',', ""), t.name);
+    let mut list = yt_results(&q).await?;
+    // Os canais " - Topic" só têm a capa parada.
+    list.retain(|(topic, _)| !topic);
+    best(t, &list).with_context(|| format!("não achei um clipe de “{}”", t.name))
+}
+
+/// Faixas parecidas com um vídeo: o Mix que o YouTube monta para ele.
+pub async fn yt_related(id: &str) -> Result<Vec<TrackRef>> {
+    let vis = visitor().await?;
+    let v = innertube(&WEB, "next", json!({"videoId": id, "playlistId": format!("RD{id}")}), Some(&vis)).await?;
+    Ok(mix(&v, id))
+}
+
+fn mix(v: &Value, id: &str) -> Vec<TrackRef> {
+    let page = &v["contents"]["twoColumnWatchNextResults"];
+    let items = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut list: Vec<Track> = items(&page["playlist"]["playlist"]["contents"])
+        .iter()
+        .filter_map(|i| Some(video(&i["playlistPanelVideoRenderer"])?.1))
+        .collect();
+    if list.len() < 2 {
+        // Nem todo vídeo tem Mix; os relacionados vêm sempre.
+        let more = items(&page["secondaryResults"]["secondaryResults"]["results"]);
+        list = more.iter().filter_map(|i| lockup(&i["lockupViewModel"])).collect();
+    }
+    list.retain(|t| t.uri.strip_prefix("youtube:") != Some(id));
+    list.into_iter().map(Arc::new).collect()
+}
+
+/// O cartão novo dos vídeos relacionados.
+fn lockup(v: &Value) -> Option<Track> {
+    let id = v["contentId"].as_str().filter(|i| i.len() == 11)?;
+    let meta = &v["metadata"]["lockupMetadataViewModel"];
+    let who = &meta["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]["content"];
+    let (cover_small, cover_large) = thumbs(id);
+    Some(Track {
+        uri: format!("youtube:{id}"),
+        name: meta["title"]["content"].as_str()?.into(),
+        artists: vec![ArtistRef { name: who.as_str().unwrap_or("YouTube").trim_end_matches(" - Topic").into(), uri: String::new() }],
+        album: "YouTube".into(),
+        duration_ms: badge(&v["contentImage"])?,
+        cover_small,
+        cover_large,
+        ..Default::default()
+    })
+}
+
+/// A duração escrita sobre a miniatura, onde quer que ela esteja.
+fn badge(v: &Value) -> Option<u32> {
+    match v {
+        Value::Object(o) => o
+            .get("thumbnailBadgeViewModel")
+            .and_then(|b| clock(b["text"].as_str()?))
+            .or_else(|| o.values().find_map(badge)),
+        Value::Array(a) => a.iter().find_map(badge),
+        _ => None,
+    }
+}
+
+pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
+    let v = yt_player(id).await?;
+    let f = original(&v["streamingData"]["adaptiveFormats"]).context("sem áudio AAC")?;
     let url = from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])?;
     let size: Option<u64> = f["contentLength"].as_str().and_then(|n| n.parse().ok());
-    let mut req = net::client().get(url).header("user-agent", VISION.agent);
-    if let Some(n) = size {
-        // Pedindo a faixa inteira como intervalo ela vem em menos de um segundo; sem
-        // isso o YouTube entrega no ritmo da reprodução.
-        req = req.header("range", format!("bytes=0-{}", n.saturating_sub(1)));
-    }
-    let res = req.send().await?.error_for_status()?;
     w.expect(size.unwrap_or(0));
-    let n = pour(res, w).await?;
-    match size {
-        Some(s) if s != n => Err(anyhow!("o YouTube cortou o áudio em {n} de {s} bytes")),
-        _ => Ok(()),
+    let mut at = 0;
+    // Intervalos grandes, ou nenhum, saem no ritmo da reprodução: 20 MB levavam mais de
+    // dez minutos. Aos pedaços a mesma faixa chega em dois segundos.
+    while size.is_none_or(|s| at < s) {
+        let end = size.map_or(at + PIECE, |s| s.min(at + PIECE));
+        let res = net::client()
+            .get(url.clone())
+            .header("user-agent", VISION.agent)
+            .header("range", format!("bytes={at}-{}", end - 1))
+            .send()
+            .await?
+            .error_for_status()?;
+        let n = pour(res, w).await?;
+        at += n;
+        match size {
+            Some(s) if at != end => bail!("o YouTube cortou o áudio em {at} de {s} bytes"),
+            None if n < PIECE => break,
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// O AAC do vídeo. Nos dublados há um por idioma, e só o original interessa.
+fn original(formats: &Value) -> Option<&Value> {
+    let aac = || formats.as_array().into_iter().flatten().filter(|f| f["itag"] == 140 && f["url"].is_string());
+    aac().find(|f| f["audioTrack"]["audioIsDefault"] == true).or_else(|| aac().next())
 }
 
 async fn pour(mut res: reqwest::Response, w: &Writer) -> Result<u64> {
@@ -349,6 +481,14 @@ fn segments(list: &str, base: &reqwest::Url) -> Result<Vec<reqwest::Url>> {
     Ok(out)
 }
 
+pub async fn sc_related(link: &str) -> Result<Vec<TrackRef>> {
+    let v = sc_get("https://api-v2.soundcloud.com/resolve", &[("url", link)]).await?;
+    let id = v["id"].as_u64().context("faixa sem número")?;
+    let v = sc_get(&format!("https://api-v2.soundcloud.com/tracks/{id}/related"), &[("limit", "30")]).await?;
+    let list = v["collection"].as_array().context("resposta inesperada do SoundCloud")?;
+    Ok(list.iter().filter(|t| sc_stream(t).is_some()).filter_map(sc_track).map(Arc::new).collect())
+}
+
 pub async fn sc_pour(link: &str, w: &Writer) -> Result<()> {
     let v = sc_get("https://api-v2.soundcloud.com/resolve", &[("url", link)]).await?;
     let api = sc_stream(&v).context("esta faixa só toca no app do SoundCloud")?;
@@ -417,6 +557,36 @@ mod tests {
         assert_eq!(sc_stream(&v), None);
         let id = "a".repeat(32);
         assert_eq!(find_id(&format!("x,client_id:\"{id}\",y"), "client_id:"), Some(id));
+    }
+
+    #[test]
+    fn picks_the_original_audio() {
+        let f = |itag: u32, url: &str, main: Option<bool>| json!({"itag": itag, "url": url, "audioTrack": main.map(|m| json!({"audioIsDefault": m}))});
+        let dubbed = json!([f(251, "x", Some(true)), f(140, "en", Some(false)), f(140, "pt", Some(true))]);
+        assert_eq!(original(&dubbed).unwrap()["url"], "pt");
+        assert_eq!(original(&json!([f(140, "a", None)])).unwrap()["url"], "a");
+        assert!(original(&json!([{"itag": 140}])).is_none());
+    }
+
+    #[test]
+    fn picks_picture_and_mix() {
+        let f = |mime: &str, w: u32, h: u32, fps: u32| json!({"mimeType": mime, "width": w, "height": h, "fps": fps, "url": "https://x", "indexRange": {"end": "9"}});
+        let avc = "video/mp4; codecs=\"avc1.4d401f\"";
+        let l = json!([f(avc, 1920, 1080, 25), f(avc, 1280, 720, 50), f(avc, 854, 480, 25), f(avc, 640, 360, 25), f("video/webm; codecs=\"vp9\"", 1280, 720, 25)]);
+        assert_eq!(picture(&l).unwrap()["height"], 480);
+        assert_eq!(picture(&json!([f(avc, 720, 1280, 30)])).unwrap()["height"], 1280);
+        assert!(picture(&json!([{"mimeType": avc}])).is_none());
+        let item = |id: &str| json!({"playlistPanelVideoRenderer": {"videoId": id, "title": {"simpleText": "T"}, "longBylineText": {"runs": [{"text": "A"}]}, "lengthText": {"simpleText": "3:01"}}});
+        let v = json!({"contents": {"twoColumnWatchNextResults": {"playlist": {"playlist": {"contents": [item("AAAAAAAAAAA"), item("BBBBBBBBBBB")]}}}}});
+        let m = mix(&v, "AAAAAAAAAAA");
+        assert_eq!((m.len(), m[0].uri.as_str(), m[0].duration_ms), (1, "youtube:BBBBBBBBBBB", 181_000));
+        assert!(mix(&json!({}), "x").is_empty());
+        let card = json!({"lockupViewModel": {"contentId": "CCCCCCCCCCC",
+            "contentImage": {"thumbnailViewModel": {"overlays": [{"x": {"badges": [{"thumbnailBadgeViewModel": {"text": "2:05"}}]}}]}},
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": "C"}, "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [{"text": {"content": "Banda"}}]}]}}}}}});
+        let v = json!({"contents": {"twoColumnWatchNextResults": {"secondaryResults": {"secondaryResults": {"results": [card, {"continuationItemRenderer": {}}]}}}}});
+        let m = mix(&v, "x");
+        assert_eq!((m.len(), m[0].name.as_str(), m[0].artist_line().as_str(), m[0].duration_ms), (1, "C", "Banda", 125_000));
     }
 
     #[test]

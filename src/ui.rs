@@ -580,10 +580,22 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             repaint(ui);
             page_tint(ui);
         }
-        UiMsg::Settings { bitrate, normalisation, substitute } => {
+        UiMsg::Settings { bitrate, normalisation, substitute, autoplay } => {
             w.set_substitute(substitute);
+            w.set_autoplay(autoplay);
             w.set_bitrate(bitrate as i32);
             w.set_normalisation(normalisation);
+        }
+        UiMsg::VideoStatus(text) => {
+            w.set_video_status(text.into());
+            w.set_video_frame(Image::default());
+        }
+        UiMsg::Frame(f) => {
+            // Um quadro pode chegar logo depois de a página fechar.
+            if w.get_view() == "video" {
+                w.set_video_status(Default::default());
+                w.set_video_frame(Image::from_rgb8(f.picture.clone()));
+            }
         }
         UiMsg::Devices(d, current) => {
             w.set_device(current.into());
@@ -757,6 +769,7 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_set_plugin, |id, v| Cmd::SetPlugin(id.into(), v));
     on!(on_set_theme, |n| Cmd::SetTheme(n.into()));
     on!(on_set_bitrate, |b| Cmd::SetBitrate(b as u16));
+    on!(on_set_autoplay, |v| Cmd::SetAutoplay(v));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
     on!(on_set_substitute, |v| Cmd::SetSubstitute(v));
     on!(on_sort_by, |c| Cmd::Sort(c));
@@ -830,6 +843,8 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             "sleep" => Cmd::Sleep,
             "lyrics" => Cmd::Nav(Page::Lyrics),
             "queue" => Cmd::Nav(Page::Queue),
+            "video" => Cmd::Nav(Page::Video),
+            "radio" => Cmd::Radio,
             "fetch-themes" => Cmd::FetchThemes,
             "full" => {
                 if let Some(w) = weak.upgrade() {

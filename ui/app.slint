@@ -155,6 +155,9 @@ export component AppWindow inherits Window {
     in property <image> next-cover;
     in property <string> sleep;
     in property <bool> substitute;
+    in property <bool> autoplay;
+    in property <image> video-frame;
+    in property <string> video-status;
     in-out property <bool> show-now: true;
     in-out property <bool> show-left: false;
     in property <string> time-left;
@@ -218,6 +221,7 @@ export component AppWindow inherits Window {
     callback set-theme(string);
     callback filter-themes(string);
     callback set-substitute(bool);
+    callback set-autoplay(bool);
     callback sort-by(int);
     callback wheel(float);
     callback set-bitrate(int);
@@ -658,6 +662,15 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.view == "video": Rectangle {
+                        background: black;
+                        border-radius: 8px;
+                        clip: true;
+                        Image { width: 100%; height: 100%; source: root.video-frame; image-fit: contain; }
+                        if root.video-status != "": Text { width: parent.width - 48px; text: root.video-status; color: white; font-size: 16px; horizontal-alignment: center; wrap: word-wrap; }
+                        TouchArea { clicked => { root.action("toggle"); } double-clicked => { root.action("full"); } }
+                    }
+
                     if root.view == "plugins": ScrollView {
                         VerticalLayout {
                             alignment: start;
@@ -770,6 +783,12 @@ export component AppWindow inherits Window {
                                     Text { text: "Usar o YouTube quando o Spotify recusar"; color: Theme.text; vertical-alignment: center; }
                                 }
                                 Note { text: "A mesma música é procurada pelo título, artista e duração. Pode vir outra versão."; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; Toggle { label: "Continuar com músicas parecidas"; checked: root.autoplay; toggled(on) => { root.set-autoplay(on); } } }
+                                    Text { text: "Continuar com músicas parecidas quando a fila acabar"; color: Theme.text; vertical-alignment: center; }
+                                }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Atalhos"; }
                                 Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   / ou Ctrl+K: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }
@@ -864,13 +883,13 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         spacing: 2px;
-                        Text { text: root.now-title; color: Theme.text; font-weight: 500; overflow: elide; max-width: bar.side - 140px; }
+                        Text { text: root.now-title; color: Theme.text; font-weight: 500; overflow: elide; max-width: bar.side - 176px; }
                         Text {
                             text: root.now-artist;
                             color: artist-ta.has-hover ? Theme.text : Theme.subtext;
                             font-size: 12px;
                             overflow: elide;
-                            max-width: bar.side - 140px;
+                            max-width: bar.side - 176px;
                             artist-ta := TouchArea { mouse-cursor: pointer; enabled: root.has-track; clicked => { root.action("now-artist"); } }
                         }
                     }
@@ -882,6 +901,10 @@ export component AppWindow inherits Window {
                             active: root.liked;
                             clicked => { root.action("like"); }
                         }
+                    }
+                    if root.has-track: VerticalLayout {
+                        alignment: center;
+                        IconButton { icon: @image-url("../assets/icons/radio.svg"); label: "Rádio: tocar músicas parecidas"; clicked => { root.action("radio"); } }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -939,6 +962,7 @@ export component AppWindow inherits Window {
                             if root.sleep != "": Text { text: root.sleep; font-size: 11px; color: Theme.button; vertical-alignment: center; }
                         }
                     }
+                    VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/video.svg"); label: "Videoclipe"; active: root.nav == "video"; enabled: root.has-track; clicked => { root.action(root.nav == "video" ? "back" : "video"); } } }
                     if root.wide >= 1180px: VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/panel.svg"); label: "Painel da música"; active: root.panel-open; clicked => { root.show-now = !root.show-now; } } }
                     if root.on-lyrics: VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/lyrics.svg"); label: "Letra"; active: root.nav == "lyrics"; clicked => { root.action(root.nav == "lyrics" ? "back" : "lyrics"); } } }
                     VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/queue.svg"); label: "Fila"; active: root.nav == "queue"; clicked => { root.action(root.nav == "queue" ? "back" : "queue"); } } }
@@ -952,7 +976,7 @@ export component AppWindow inherits Window {
         }
 
         // Full App Display
-        if root.full: Rectangle {
+        if root.full && root.view != "video": Rectangle {
             background: @linear-gradient(180deg, root.now-tint 0%, Theme.main 85%);
             TouchArea { double-clicked => { root.action("full"); } }
             HorizontalLayout {
@@ -986,6 +1010,37 @@ export component AppWindow inherits Window {
                     synced: root.lyric-synced;
                     status: root.lyric-status;
                     size: 28px;
+                }
+            }
+        }
+
+        // Clipe em tela cheia
+        if root.full && root.view == "video": Rectangle {
+            background: black;
+            Image { width: 100%; height: 100%; source: root.video-frame; image-fit: contain; }
+            if root.video-status != "": Text { width: parent.width - 48px; text: root.video-status; color: white; font-size: 18px; horizontal-alignment: center; wrap: word-wrap; }
+            film := TouchArea {
+                // Parado, o mouse esconde os controles.
+                property <bool> awake: true;
+                moved => { self.awake = true; rest.restart(); }
+                clicked => { root.action("toggle"); }
+                double-clicked => { root.action("full"); }
+                rest := Timer { interval: 2.5s; running: film.awake; triggered => { film.awake = false; } }
+            }
+            if film.awake || !root.playing: Rectangle {
+                y: parent.height - self.height;
+                height: 76px;
+                background: black.with-alpha(65%);
+                HorizontalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+                    IconButton { icon: @image-url("../assets/icons/prev.svg"); label: "Anterior"; clicked => { root.action("prev"); } }
+                    IconButton { icon: root.playing ? @image-url("../assets/icons/pause.svg") : @image-url("../assets/icons/play.svg"); label: root.playing ? "Pausar" : "Tocar"; clicked => { root.action("toggle"); } }
+                    IconButton { icon: @image-url("../assets/icons/next.svg"); label: "Próxima"; clicked => { root.action("next"); } }
+                    Text { text: root.time-now; color: white; font-size: 12px; vertical-alignment: center; }
+                    Bar { horizontal-stretch: 1; label: "Posição"; value: root.progress; moved-to(v) => { root.seek(v); } }
+                    Text { text: root.time-total; color: white; font-size: 12px; vertical-alignment: center; }
+                    IconButton { icon: @image-url("../assets/icons/expand.svg"); label: "Sair da tela cheia"; clicked => { root.action("full"); } }
                 }
             }
         }

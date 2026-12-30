@@ -2,10 +2,13 @@
 
 mod api;
 mod app;
+mod clip;
 mod config;
+mod decode;
 mod demo;
 mod engine;
 mod ext;
+mod fmp4;
 mod guard;
 mod images;
 mod lyrics;

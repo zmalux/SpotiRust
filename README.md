@@ -36,7 +36,9 @@ O que mantém o consumo baixo:
 
 ## O que ele faz
 
-- Início, busca, playlists, álbuns, artistas, músicas curtidas, fila e rádio por música.
+- Início, busca, playlists, álbuns, artistas, músicas curtidas e fila.
+- Rádio: o botão de ondas monta uma sequência de músicas parecidas com a atual. Sem ela, quando a fila acaba o app continua com parecidas, e dá para desligar isso em Configurações.
+- Videoclipe dentro do app, na página ou em tela cheia, com a imagem no ritmo do som.
 - Áudio de até 320 kbps, volume igualado entre faixas, aleatório e repetição.
 - Controle de outros aparelhos com o Spotify aberto.
 - Letra sincronizada e tela cheia.
@@ -51,6 +53,12 @@ Escolha a fonte na busca ou cole um link de música, álbum ou playlist do YouTu
 A busca e o áudio são pedidos direto aos dois serviços, e a música começa a tocar enquanto ainda baixa.
 
 Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o [QuickJS](https://github.com/quickjs-ng/quickjs) dos repositórios oficiais, confere a assinatura e a soma SHA-256 e depois mantém o yt-dlp atualizado. O áudio fica na memória só enquanto é usado. Nesses casos o yt-dlp roda como processo separado e gasta memória por alguns segundos.
+
+### Videoclipes
+
+O botão de vídeo no player abre o clipe da música atual. Nas do YouTube é o próprio vídeo. Nas do Spotify e do SoundCloud o app procura o clipe pelo título, artista e duração, e o som passa a ser o do clipe até a música acabar.
+
+O vídeo vem do YouTube em H.264, em até 720p, e é decodificado pelo processador. Só dois trechos de poucos segundos ficam na memória, e tudo é liberado ao sair da página.
 
 ## Plugins do Spicetify
 
@@ -114,6 +122,8 @@ No Linux, instale antes `libasound2-dev` e `libfontconfig-dev`.
 | `src/api.rs` | Catálogo e biblioteca |
 | `src/web.rs`, `src/stream.rs` | Consultas ao YouTube e ao SoundCloud e áudio que toca enquanto baixa |
 | `src/ext.rs`, `src/tools.rs` | Player dessas fontes e a reserva com o yt-dlp |
+| `src/decode.rs` | Decodificador do áudio externo, com pulos exatos |
+| `src/clip.rs`, `src/fmp4.rs` | Videoclipe: leitura por trechos, decodificação e sincronia |
 | `src/guard.rs`, `src/win.rs` | Proteções do processo, credencial cifrada e ícone |
 | `src/plugins.rs`, `src/theme.rs`, `src/market.rs`, `src/lyrics.rs`, `src/wnp.rs` | Plugins, temas, letras e WebNowPlaying |
 
@@ -131,6 +141,6 @@ Este é um projeto independente, sem vínculo com Spotify, YouTube ou SoundCloud
 
 ## Créditos e licença
 
-Construído com [librespot](https://github.com/librespot-org/librespot), [Slint](https://slint.dev), [rustify](https://github.com/Davidonchik/rustify), [Spicetify](https://github.com/spicetify/cli), [spicetify-themes](https://github.com/spicetify/spicetify-themes), yt-dlp, QuickJS-ng e LRCLIB. Detalhes em [NOTICE](NOTICE).
+Construído com [librespot](https://github.com/librespot-org/librespot), [Slint](https://slint.dev), [OpenH264](https://github.com/cisco/openh264), [rustify](https://github.com/Davidonchik/rustify), [Spicetify](https://github.com/spicetify/cli), [spicetify-themes](https://github.com/spicetify/spicetify-themes), yt-dlp, QuickJS-ng e LRCLIB. Detalhes em [NOTICE](NOTICE).
 
 [GPL-3.0-or-later](LICENSE).
