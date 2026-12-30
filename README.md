@@ -13,18 +13,17 @@ As imagens desta página usam o catálogo fictício do modo de demonstração.
 1. Baixe o `spotirust.exe` na página de [Releases](https://github.com/zmalux/SpotiRust/releases). Não precisa instalar.
 2. Abra e clique em **Entrar com o Spotify**. O navegador abre, você autoriza e volta para o app.
 
-É preciso ter **Spotify Premium**. Contas criadas a partir de cerca de novembro de 2025 podem entrar e não conseguir tocar, porque o Spotify recusa a chave de áudio para clientes não oficiais ([librespot #1649](https://github.com/librespot-org/librespot/issues/1649)).
+É preciso ter **Spotify Premium**. Em algumas contas o Spotify recusa a chave de áudio para clientes não oficiais ([librespot #1649](https://github.com/librespot-org/librespot/issues/1649)). Quando isso acontece, o app procura a mesma música no YouTube pelo título, artista e duração e toca de lá, com a sua biblioteca igual. Pode vir outra versão da música, e dá para desligar em Configurações.
 
 Para conhecer sem conta, rode `spotirust.exe --demo`.
 
 ## Memória
 
-Medido em 30/12/2026 num PC com Windows, 10 segundos depois de abrir:
+Medido em 30/12/2026 num PC com Windows, na versão 0.2:
 
 | | RAM privada | Conjunto de trabalho | CPU parada |
 | --- | --- | --- | --- |
-| Tela de login | 6,9 MB | 24,6 MB | 0% |
-| Modo de demonstração, com capas e listas | 8,6 MB | 27,4 MB | 0% |
+| Modo de demonstração, com capas e listas | 11,4 MB | 29,6 MB | 0% |
 
 A RAM privada é o que só o app ocupa. O conjunto de trabalho soma partes que o Windows compartilha com outros programas. O consumo com a conta conectada e música tocando ainda não foi medido, e deve ser maior.
 
@@ -41,7 +40,7 @@ O que mantém o consumo baixo:
 - Áudio de até 320 kbps, volume igualado entre faixas, aleatório e repetição.
 - Controle de outros aparelhos com o Spotify aberto.
 - Letra sincronizada e tela cheia.
-- 79 paletas dos temas do Spicetify. Para usar outra, ponha o `color.ini` em `%APPDATA%\SpotiRust\themes`.
+- 79 paletas de temas do Spicetify incluídas, e um botão que traz as cores de todos os temas do Marketplace (922 esquemas em 30/12/2026). Para usar outra, ponha o `color.ini` em `%APPDATA%\SpotiRust\themes`.
 
 ![Tela cheia com capa e letra](docs/cheia.png)
 
@@ -49,7 +48,9 @@ O que mantém o consumo baixo:
 
 Escolha a fonte na busca ou cole um link de música, álbum ou playlist do YouTube, YouTube Music ou SoundCloud. Não há outro login. As faixas entram na mesma fila das do Spotify, e as curtidas ficam salvas no computador.
 
-Na primeira busca o app baixa o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o [QuickJS](https://github.com/quickjs-ng/quickjs) dos repositórios oficiais, confere a soma SHA-256 e depois mantém o yt-dlp atualizado. O áudio fica na memória só enquanto é usado. Enquanto busca ou abre uma faixa dessas, o yt-dlp roda como processo separado e gasta memória por alguns segundos.
+A busca e o áudio são pedidos direto aos dois serviços, e a música começa a tocar enquanto ainda baixa.
+
+Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o [QuickJS](https://github.com/quickjs-ng/quickjs) dos repositórios oficiais, confere a soma SHA-256 e depois mantém o yt-dlp atualizado. O áudio fica na memória só enquanto é usado. Nesses casos o yt-dlp roda como processo separado e gasta memória por alguns segundos.
 
 ## Plugins do Spicetify
 
@@ -66,6 +67,11 @@ Os originais são JavaScript que mexe na página do cliente oficial, então não
 | New Releases | Lançamentos dos artistas seguidos |
 | Auto Skip Explicit | Pula músicas explícitas |
 | WebNowPlaying | Envia a música atual ao Rainmeter e aceita comandos |
+| Sleep Timer | Para a música em 15, 30 ou 60 minutos, ou no fim da faixa |
+| Dynamic Theme | A cor de destaque acompanha a capa |
+| Sort Play | Ordena a lista por título, álbum ou duração e toca nessa ordem |
+| Playlist Stats | Número de músicas e duração da lista |
+| Volume Percentage | Volume em porcentagem e ajuste pela roda do mouse |
 | Shuffle+ e Full App Display | Já fazem parte do app |
 
 Ficaram de fora: extensões `.js` do Marketplace, `user.css` e `theme.js` dos temas (só as cores são lidas), Auto Skip Video, o app do Reddit e bloqueio de anúncios.
@@ -106,8 +112,9 @@ No Linux, instale antes `libasound2-dev` e `libfontconfig-dev`.
 | `src/ui.rs`, `ui/*.slint` | Interface |
 | `src/engine.rs` | Login, sessão e áudio do Spotify, pela librespot |
 | `src/api.rs` | Catálogo e biblioteca |
-| `src/ext.rs`, `src/tools.rs` | YouTube e SoundCloud |
-| `src/plugins.rs`, `src/theme.rs`, `src/lyrics.rs`, `src/wnp.rs` | Plugins, temas, letras e WebNowPlaying |
+| `src/web.rs`, `src/stream.rs` | Consultas ao YouTube e ao SoundCloud e áudio que toca enquanto baixa |
+| `src/ext.rs`, `src/tools.rs` | Player dessas fontes e a reserva com o yt-dlp |
+| `src/plugins.rs`, `src/theme.rs`, `src/market.rs`, `src/lyrics.rs`, `src/wnp.rs` | Plugins, temas, letras e WebNowPlaying |
 
 ## Seus dados
 
@@ -118,7 +125,7 @@ A senha é digitada na página do Spotify e nunca passa pelo app. A credencial d
 Este é um projeto independente, sem vínculo com Spotify, YouTube ou SoundCloud.
 
 - O Spotify não autoriza clientes de terceiros como este. O serviço pode mudar e parar de funcionar, e o uso é por conta de quem usa.
-- Os termos do YouTube proíbem acessar o conteúdo por fora do site e do app, e os do SoundCloud têm restrições parecidas. Essa parte é opcional: sem usar a busca deles, nada é baixado nem contatado.
+- Os termos do YouTube proíbem acessar o conteúdo por fora do site e do app, e os do SoundCloud têm restrições parecidas. Essa parte é opcional: sem usar a busca deles e com a troca automática desligada em Configurações, nada é baixado nem contatado.
 - Não há download de músicas nem bloqueio de anúncios.
 
 ## Créditos e licença

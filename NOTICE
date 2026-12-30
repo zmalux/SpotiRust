@@ -9,8 +9,10 @@ SpotiRust usa código, dados ou formatos dos projetos abaixo.
 - spicetify-themes (MIT): paletas em assets/themes.ini, ver assets/THEMES-LICENSE.
   https://github.com/spicetify/spicetify-themes
 - Slint (GPL-3.0): interface. https://github.com/slint-ui/slint
+- Figtree (SIL OFL 1.1): fonte da interface, ver assets/fonts/OFL.txt.
+  https://github.com/erikdkennedy/figtree
 
-Baixados separadamente na primeira busca do YouTube ou SoundCloud, sem alteração:
+Baixados separadamente, só quando necessários, sem alteração:
 
 - yt-dlp (Unlicense). https://github.com/yt-dlp/yt-dlp
 - QuickJS-ng (MIT). https://github.com/quickjs-ng/quickjs
