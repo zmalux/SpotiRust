@@ -289,14 +289,7 @@ pub async fn open(home: &Path, notify: Arc<Notify>, t: &TrackRef, clip: Option<S
     let home = home.to_path_buf();
     tokio::spawn(async move {
         let fast = match uri.split_once(':') {
-            Some(("youtube", id)) => match web::yt_pour(id, &w).await {
-                // Uma recusa passageira custa menos que abrir o yt-dlp.
-                Err(e) if w.is_empty() && !w.abandoned() => {
-                    log::info!("nova tentativa: {e:#}");
-                    web::yt_pour(id, &w).await
-                }
-                r => r,
-            },
+            Some(("youtube", id)) => web::yt_pour(id, &w).await,
             _ => web::sc_pour(&url, &w).await,
         };
         let r = match fast {
@@ -739,7 +732,7 @@ mod tests {
             }
         }
         println!("{ok} de {all}");
-        assert!(ok * 4 >= all * 3);
+        assert!(ok * 10 >= all * 9);
     }
 
     /// Uma faixa do Spotify encontrada no YouTube.

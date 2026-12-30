@@ -68,7 +68,14 @@ async fn innertube(c: &Client, what: &str, mut body: Value, visitor: Option<&str
     if let Some(v) = visitor {
         req = req.header("x-goog-visitor-id", v);
     }
-    Ok(req.send().await?.error_for_status()?.json().await?)
+    Ok(sent(req).await?.json().await?)
+}
+
+/// Envia e confere a resposta. O erro sai sem o endereço, que nos links de áudio traz o
+/// IP de quem pediu.
+async fn sent(req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    let clean = reqwest::Error::without_url;
+    Ok(req.send().await.map_err(clean)?.error_for_status().map_err(clean)?)
 }
 
 fn runs(v: &Value) -> String {
@@ -123,7 +130,8 @@ async fn yt_results(q: &str) -> Result<Vec<(bool, Track)>> {
     // O filtro deixa só vídeos nos resultados.
     let v = innertube(&WEB, "search", json!({"query": q, "params": "EgIQAfABAQ=="}), None).await?;
     if let Some(id) = v["responseContext"]["visitorData"].as_str() {
-        *VISITOR.lock().await = Some(id.into());
+        // Um que já funciona vale mais que um novo: ver `with_visitor`.
+        VISITOR.lock().await.get_or_insert_with(|| id.into());
     }
     let list = videos(&v);
     if list.is_empty() && v["contents"].is_null() {
@@ -153,46 +161,55 @@ async fn yt_player(id: &str) -> Result<Value> {
     let v = innertube(&VISION, "player", body, Some(&vis)).await?;
     let state = &v["playabilityStatus"];
     if state["status"] != "OK" {
-        *VISITOR.lock().await = None;
         bail!("YouTube: {}", state["reason"].as_str().unwrap_or("vídeo indisponível"));
     }
     Ok(v)
 }
 
+/// Os servidores recusam o áudio de alguns identificadores de visitante e de outros não.
+/// Numa recusa, troca o identificador e tenta de novo, o que custa menos de um segundo.
+async fn with_visitor<T, F: Future<Output = Result<T>>>(again: impl Fn() -> bool, work: impl Fn() -> F) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        match work().await {
+            Err(e) if tries < 3 && again() => {
+                tries += 1;
+                log::info!("novo visitante depois de: {e:#}");
+                *VISITOR.lock().await = None;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Imagem de um vídeo, baixada por trechos.
 pub struct Video {
     url: reqwest::Url,
-    /// Onde termina o índice.
-    pub head: u64,
 }
 
 impl Video {
     pub async fn part(&self, at: u64, size: u64) -> Result<Vec<u8>> {
         ensure!(size > 0 && size <= MAX_PART, "trecho de vídeo grande demais");
-        let res = net::client()
-            .get(self.url.clone())
-            .header("user-agent", VISION.agent)
-            .header("range", format!("bytes={at}-{}", at + size - 1))
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| e.without_url())?
-            .error_for_status()
-            .map_err(|e| e.without_url())?;
+        let req = net::client().get(self.url.clone()).header("user-agent", VISION.agent);
+        let res = sent(req.header("range", format!("bytes={at}-{}", at + size - 1)).timeout(Duration::from_secs(20))).await?;
         ensure!(res.status().as_u16() == 206, "o servidor ignorou o trecho pedido");
-        let b = res.bytes().await?;
+        let b = res.bytes().await.map_err(|e| e.without_url())?;
         ensure!(b.len() as u64 == size, "trecho de vídeo cortado");
         Ok(b.into())
     }
 }
 
-pub async fn yt_video(id: &str) -> Result<Video> {
-    let v = yt_player(id).await?;
-    let f = picture(&v["streamingData"]["adaptiveFormats"]).context("este vídeo não tem imagem em H.264")?;
-    Ok(Video {
-        url: from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])?,
-        head: f["indexRange"]["end"].as_str().and_then(|n| n.parse::<u64>().ok()).context("vídeo sem índice")? + 1,
+/// O vídeo e o começo do arquivo dele, até o fim do índice.
+pub async fn yt_video(id: &str) -> Result<(Video, Vec<u8>)> {
+    with_visitor(|| true, || async {
+        let v = yt_player(id).await?;
+        let f = picture(&v["streamingData"]["adaptiveFormats"]).context("este vídeo não tem imagem em H.264")?;
+        let head = f["indexRange"]["end"].as_str().and_then(|n| n.parse::<u64>().ok()).context("vídeo sem índice")? + 1;
+        let v = Video { url: from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])? };
+        let start = v.part(0, head).await?;
+        Ok((v, start))
     })
+    .await
 }
 
 /// O melhor H.264 até 720p e 30 quadros.
@@ -272,6 +289,10 @@ fn badge(v: &Value) -> Option<u32> {
 }
 
 pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
+    with_visitor(|| w.is_empty() && !w.abandoned(), || yt_pour_once(id, w)).await
+}
+
+async fn yt_pour_once(id: &str, w: &Writer) -> Result<()> {
     let v = yt_player(id).await?;
     let f = original(&v["streamingData"]["adaptiveFormats"]).context("sem áudio AAC")?;
     let url = from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])?;
@@ -282,13 +303,8 @@ pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
     // dez minutos. Aos pedaços a mesma faixa chega em dois segundos.
     while size.is_none_or(|s| at < s) {
         let end = size.map_or(at + PIECE, |s| s.min(at + PIECE));
-        let res = net::client()
-            .get(url.clone())
-            .header("user-agent", VISION.agent)
-            .header("range", format!("bytes={at}-{}", end - 1))
-            .send()
-            .await?
-            .error_for_status()?;
+        let req = net::client().get(url.clone()).header("user-agent", VISION.agent);
+        let res = sent(req.header("range", format!("bytes={at}-{}", end - 1))).await?;
         let n = pour(res, w).await?;
         at += n;
         match size {
@@ -308,7 +324,7 @@ fn original(formats: &Value) -> Option<&Value> {
 
 async fn pour(mut res: reqwest::Response, w: &Writer) -> Result<u64> {
     let mut n = 0;
-    while let Some(part) = tokio::time::timeout(Duration::from_secs(20), res.chunk()).await.context("o download parou")?? {
+    while let Some(part) = tokio::time::timeout(Duration::from_secs(20), res.chunk()).await.context("o download parou")?.map_err(|e| e.without_url())? {
         w.push(&part)?;
         n += part.len() as u64;
     }
@@ -378,7 +394,7 @@ async fn sc_id() -> Result<String> {
         return Ok(id.clone());
     }
     let get = |u: String| async move {
-        anyhow::Ok(net::client().get(u).header("user-agent", BROWSER).timeout(WAIT).send().await?.error_for_status()?.text().await?)
+        anyhow::Ok(sent(net::client().get(u).header("user-agent", BROWSER).timeout(WAIT)).await?.text().await?)
     };
     let page = get("https://soundcloud.com/".into()).await?;
     let mut id = page.find("\"apiClient\"").and_then(|i| find_id(&page[i..], "\"id\""));
@@ -494,12 +510,12 @@ pub async fn sc_pour(link: &str, w: &Writer) -> Result<()> {
     let api = sc_stream(&v).context("esta faixa só toca no app do SoundCloud")?;
     let auth = v["track_authorization"].as_str().unwrap_or_default();
     let v = sc_get(api, &[("track_authorization", auth)]).await?;
-    let res = net::client().get(from_host(v["url"].as_str().context("sem endereço")?, SC_HOSTS)?).timeout(WAIT).send().await?.error_for_status()?;
+    let res = sent(net::client().get(from_host(v["url"].as_str().context("sem endereço")?, SC_HOSTS)?).timeout(WAIT)).await?;
     let base = res.url().clone();
-    let parts = segments(&res.text().await?, &base)?;
+    let parts = segments(&res.text().await.map_err(|e| e.without_url())?, &base)?;
     let mut got = iter(parts)
         .map(|u| async move {
-            anyhow::Ok(net::client().get(u).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.bytes().await?)
+            anyhow::Ok(sent(net::client().get(u).timeout(Duration::from_secs(20))).await?.bytes().await.map_err(|e| e.without_url())?)
         })
         .buffered(3);
     while let Some(b) = got.next().await {
@@ -566,6 +582,19 @@ mod tests {
         assert_eq!(original(&dubbed).unwrap()["url"], "pt");
         assert_eq!(original(&json!([f(140, "a", None)])).unwrap()["url"], "a");
         assert!(original(&json!([{"itag": 140}])).is_none());
+    }
+
+    #[tokio::test]
+    async fn retries_with_another_visitor() {
+        let n = std::cell::Cell::new(0);
+        let work = || async {
+            n.set(n.get() + 1);
+            if n.get() < 3 { bail!("403") } else { Ok(n.get()) }
+        };
+        assert_eq!(with_visitor(|| true, work).await.unwrap(), 3);
+        n.set(0);
+        assert!(with_visitor(|| false, work).await.is_err());
+        assert_eq!(n.get(), 1);
     }
 
     #[test]

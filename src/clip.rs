@@ -91,9 +91,8 @@ fn open(rt: &tokio::runtime::Handle, id: &str) -> Result<(Origin, Head)> {
         return Ok((Origin::File(d), head));
     }
     rt.block_on(async {
-        let v = web::yt_video(id).await?;
-        let head = Head::read(&v.part(0, v.head).await?)?;
-        Ok((Origin::Net(v), head))
+        let (v, start) = web::yt_video(id).await?;
+        Ok((Origin::Net(v), Head::read(&start)?))
     })
 }
 

@@ -2144,7 +2144,11 @@ async fn related(api: Option<Api>, session: Option<librespot_core::Session>, t: 
             crate::web::yt_match(t).await?
         }
     };
-    crate::web::yt_related(&id).await
+    let mut list = crate::web::yt_related(&id).await?;
+    // Sem Mix vêm vídeos quaisquer: os bem mais longos que a música raramente são música.
+    let limit = (t.duration_ms / 2 * 3).max(12 * 60_000);
+    list.retain(|t| t.duration_ms <= limit);
+    Ok(list)
 }
 
 async fn load_page(api: &Api, page: &Page) -> Result<PageData> {
