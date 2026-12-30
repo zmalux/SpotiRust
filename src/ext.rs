@@ -4,7 +4,7 @@
 //! O áudio fica na memória enquanto toca e nunca vai para o disco.
 
 use crate::{
-    decode::Song,
+    decode::{Resampled, Song},
     engine::Event,
     model::*,
     stream::{self, AudioRef, Writer},
@@ -374,6 +374,22 @@ fn gain(v: f32) -> f32 {
     v.clamp(0.0, 1.0).powi(3)
 }
 
+/// Abre a saída com folga de 100 ms, para o som não falhar com o computador ocupado.
+fn speakers() -> Result<OutputStream> {
+    let roomy = OutputStreamBuilder::from_default_device().and_then(|b| {
+        use rodio::{cpal::BufferSize, cpal::traits::{DeviceTrait, HostTrait}};
+        let rate = rodio::cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.default_output_config().ok())
+            .map_or(48_000, |c| c.sample_rate().0);
+        b.with_buffer_size(BufferSize::Fixed(rate / 10)).open_stream()
+    });
+    Ok(match roomy {
+        Ok(o) => o,
+        Err(_) => OutputStreamBuilder::open_default_stream()?,
+    })
+}
+
 struct Playing {
     id: u64,
     audio: AudioRef,
@@ -398,8 +414,9 @@ impl Playing {
     fn open(id: u64, audio: AudioRef, pos: u32, volume: f32) -> Result<Playing> {
         let stop = Arc::new(AtomicBool::new(false));
         let (source, whole) = decode(&audio, &stop)?;
-        let mut out = OutputStreamBuilder::open_default_stream()?;
+        let mut out = speakers()?;
         out.log_on_drop(false);
+        let source = Resampled::new(source, out.config().sample_rate());
         let sink = Sink::connect_new(out.mixer());
         sink.set_volume(gain(volume));
         let mut p = Playing { id, audio, sink, whole, wanted: None, stop, _out: out };
@@ -569,13 +586,40 @@ mod tests {
     /// deste arquivo não informa a duração, como nos do YouTube.
     #[test]
     fn seeking_moves_the_sound() {
-        let (mut d, _) = decode(&stream::Audio::whole(include_bytes!("../tests/fixtures/steps.m4a")), &Default::default()).unwrap();
+        let (d, _) = decode(&stream::Audio::whole(include_bytes!("../tests/fixtures/steps.m4a")), &Default::default()).unwrap();
+        let mut d = Resampled::new(d, 48_000);
         for s in [7u64, 1, 11, 5] {
             d.try_seek(Duration::from_millis(s * 1000 + 100)).unwrap();
             let v: Vec<f32> = d.by_ref().take(8000).collect();
-            let hz = v.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * 22_050.0 / 8000.0;
+            let hz = v.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * 48_000.0 / 8000.0;
             let want = (400 + 400 * (s / 2)) as f32;
             assert!((hz - want).abs() < 25.0, "{s} s: {hz} Hz no lugar de {want}");
+        }
+    }
+
+    /// O som que chega à placa, passando pelo mesmo caminho do app: um tom puro diferente
+    /// em cada lado, que não pode ganhar estalos nem trocar de lado.
+    #[test]
+    fn the_card_gets_clean_sound() {
+        for rate in [44_100, 48_000, 96_000] {
+            let (mixer, out) = rodio::mixer::mixer(2, rate);
+            let sink = Sink::connect_new(&mixer);
+            let audio = stream::Audio::whole(include_bytes!("../tests/fixtures/pure.mp3"));
+            sink.append(Resampled::new(decode(&audio, &Default::default()).unwrap().0, rate));
+            let v: Vec<f32> = out.skip(rate as usize).take(rate as usize * 4).collect();
+            for (side, hz) in [(0, 500.0), (1, 900.0)] {
+                let x: Vec<f64> = v.iter().skip(side).step_by(2).map(|s| *s as f64).collect();
+                // Tira o tom esperado; o que sobra é defeito.
+                let w = std::f64::consts::TAU * hz / rate as f64;
+                let k = 2.0 / x.len() as f64;
+                let a = k * x.iter().enumerate().map(|(i, s)| s * (w * i as f64).sin()).sum::<f64>();
+                let b = k * x.iter().enumerate().map(|(i, s)| s * (w * i as f64).cos()).sum::<f64>();
+                let rest = x.iter().enumerate().map(|(i, s)| s - a * (w * i as f64).sin() - b * (w * i as f64).cos());
+                let noise = (rest.map(|r| r * r).sum::<f64>() / x.len() as f64).sqrt();
+                let db = 20.0 * (noise / ((a * a + b * b) / 2.0).sqrt()).log10();
+                println!("{rate} Hz, lado {side}: defeito em {db:.1} dB");
+                assert!(db < -50.0, "{rate} Hz, lado {side}: {db:.1} dB");
+            }
         }
     }
 
