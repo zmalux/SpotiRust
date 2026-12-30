@@ -1,0 +1,4 @@
+# Os testes de assinatura dependem dos bytes exatos.
+* text=auto eol=lf
+tests/fixtures/** -text
+*.bin binary
