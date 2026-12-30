@@ -50,7 +50,7 @@ Escolha a fonte na busca ou cole um link de música, álbum ou playlist do YouTu
 
 A busca e o áudio são pedidos direto aos dois serviços, e a música começa a tocar enquanto ainda baixa.
 
-Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o [QuickJS](https://github.com/quickjs-ng/quickjs) dos repositórios oficiais, confere a soma SHA-256 e depois mantém o yt-dlp atualizado. O áudio fica na memória só enquanto é usado. Nesses casos o yt-dlp roda como processo separado e gasta memória por alguns segundos.
+Para abrir links de playlists, ou se o caminho direto falhar, o app baixa o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o [QuickJS](https://github.com/quickjs-ng/quickjs) dos repositórios oficiais, confere a assinatura e a soma SHA-256 e depois mantém o yt-dlp atualizado. O áudio fica na memória só enquanto é usado. Nesses casos o yt-dlp roda como processo separado e gasta memória por alguns segundos.
 
 ## Plugins do Spicetify
 
@@ -114,11 +114,12 @@ No Linux, instale antes `libasound2-dev` e `libfontconfig-dev`.
 | `src/api.rs` | Catálogo e biblioteca |
 | `src/web.rs`, `src/stream.rs` | Consultas ao YouTube e ao SoundCloud e áudio que toca enquanto baixa |
 | `src/ext.rs`, `src/tools.rs` | Player dessas fontes e a reserva com o yt-dlp |
+| `src/guard.rs`, `src/win.rs` | Proteções do processo, credencial cifrada e ícone |
 | `src/plugins.rs`, `src/theme.rs`, `src/market.rs`, `src/lyrics.rs`, `src/wnp.rs` | Plugins, temas, letras e WebNowPlaying |
 
 ## Seus dados
 
-A senha é digitada na página do Spotify e nunca passa pelo app. A credencial da sessão fica em `%APPDATA%\SpotiRust\player` e é apagada em **Sair da conta**. Com o Lyrics Plus ligado, título, artista, álbum e duração vão ao lrclib.net quando o Spotify não tem a letra. O app não coleta nada.
+A senha é digitada na página do Spotify e nunca passa pelo app. A credencial da sessão fica em `%APPDATA%\SpotiRust\player`, cifrada com a sua conta do Windows, e é apagada em **Sair da conta**. As proteções do app e os limites delas estão em [SECURITY.md](SECURITY.md). Com o Lyrics Plus ligado, título, artista, álbum e duração vão ao lrclib.net quando o Spotify não tem a letra. O app não coleta nada.
 
 ## Antes de usar
 

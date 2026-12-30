@@ -1,0 +1,21 @@
+# Avisos em dependências indiretas da librespot, sem versão corrigida que ela aceite.
+# Rever a cada atualização da librespot.
+[advisories]
+ignore = [
+    # rsa: o ataque mede o tempo de operações com chave privada. A librespot só confere
+    # uma assinatura com a chave pública do Spotify.
+    "RUSTSEC-2023-0071",
+    # rustls 0.22 e rustls-webpki 0.102: vêm do conector de proxy da librespot, usado só
+    # quando há um proxy configurado. O app nunca configura um.
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
+    # quick-xml: consumo excessivo com XML malicioso. O único XML lido é o perfil da conta,
+    # recebido pela conexão autenticada com o Spotify.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

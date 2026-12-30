@@ -24,7 +24,12 @@ pub async fn load(url: &str, size: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> 
 }
 
 fn decode(bytes: &[u8], size: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    // Um arquivo pequeno pode declarar uma imagem gigante.
+    let mut max = image::Limits::default();
+    (max.max_image_width, max.max_image_height, max.max_alloc) = (Some(4096), Some(4096), Some(64 << 20));
+    r.limits(max);
+    let img = r.decode().ok()?;
     let img = if img.width().max(img.height()) > size {
         img.resize(size, size, image::imageops::FilterType::Triangle)
     } else {

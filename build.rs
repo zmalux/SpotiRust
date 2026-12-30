@@ -14,6 +14,11 @@ fn main() {
         res.set("FileDescription", "SpotiRust");
         res.set("InternalName", "SpotiRust");
         res.set("OriginalFilename", "SpotiRust.exe");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // DLLs do sistema só do System32, já na abertura; pilha protegida pelo processador.
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+            println!("cargo:rustc-link-arg-bins=/CETCOMPAT");
+        }
         res.compile().expect("ícone do executável");
     }
 }

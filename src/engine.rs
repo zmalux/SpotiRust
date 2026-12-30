@@ -1,10 +1,12 @@
 //! Áudio local pela librespot: login, sessão e player.
 
-use crate::model::format_ms;
+use crate::{guard, model::format_ms};
 use anyhow::{Context, Result, anyhow};
 use librespot_core::{
-    SpotifyUri, authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
+    SpotifyUri, authentication::Credentials, config::SessionConfig,
+    session::Session,
 };
+use librespot_protocol::authentication::AuthenticationType;
 use librespot_oauth::OAuthClientBuilder;
 use librespot_playback::{
     audio_backend,
@@ -82,25 +84,60 @@ pub struct Local {
 }
 
 pub fn has_credentials(dir: &Path) -> bool {
-    cache(dir).is_ok_and(|c| c.credentials().is_some())
+    credentials(dir).is_some()
 }
 
 pub fn forget(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join("player"));
 }
 
-fn cache(dir: &Path) -> Result<Cache> {
-    // Só credenciais: o áudio não é guardado em disco.
-    Ok(Cache::new(Some(dir.join("player")), None, None, None)?)
+fn credentials(dir: &Path) -> Option<Credentials> {
+    let old = dir.join("player").join("credentials.json");
+    if let Ok(raw) = std::fs::read(&old) {
+        // As primeiras versões guardavam a credencial sem cifra.
+        let c: Credentials = serde_json::from_slice(&raw).ok()?;
+        match save_credentials(dir, &c) {
+            Ok(()) => drop(std::fs::remove_file(&old)),
+            Err(e) => log::warn!("credencial: {e:#}"),
+        }
+        return Some(c);
+    }
+    let raw = std::fs::read(dir.join("player").join("credentials.dat")).ok()?;
+    match guard::unseal(&raw) {
+        Ok(v) => serde_json::from_slice(&v).ok(),
+        Err(e) => {
+            log::warn!("credencial: {e:#}");
+            None
+        }
+    }
+}
+
+fn save_credentials(dir: &Path, c: &Credentials) -> Result<()> {
+    let data = guard::seal(&serde_json::to_vec(c)?)?;
+    crate::config::write_private(&dir.join("player").join("credentials.dat"), &data)
+}
+
+/// Guarda a credencial reutilizável que o Spotify devolveu ao abrir a sessão.
+fn keep_credentials(dir: &Path, s: &Session) -> Result<()> {
+    let c = Credentials {
+        username: Some(s.username()),
+        auth_type: AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+        auth_data: s.auth_data(),
+    };
+    if credentials(dir).as_ref() != Some(&c) {
+        save_credentials(dir, &c)?;
+    }
+    Ok(())
 }
 
 async fn open_session(dir: &Path) -> Result<Session> {
-    let cache = cache(dir)?;
-    let creds = cache.credentials().context("falta autorizar o player")?;
-    let s = Session::new(SessionConfig::default(), Some(cache));
-    tokio::time::timeout(Duration::from_secs(25), s.connect(creds, true))
+    let creds = credentials(dir).context("falta autorizar o player")?;
+    // Sem o cache da librespot: a credencial dela iria para o disco sem cifra.
+    let s = Session::new(SessionConfig::default(), None);
+    tokio::time::timeout(Duration::from_secs(25), s.connect(creds, false))
         .await
         .map_err(|_| anyhow!("o Spotify demorou demais para responder"))??;
+    keep_credentials(dir, &s)?;
     Ok(s)
 }
 
@@ -117,9 +154,10 @@ pub async fn authorize(dir: &Path) -> Result<()> {
             .get_access_token()
     })
     .await??;
-    let s = Session::new(SessionConfig::default(), Some(cache(dir)?));
-    s.connect(Credentials::with_access_token(token.access_token), true)
+    let s = Session::new(SessionConfig::default(), None);
+    s.connect(Credentials::with_access_token(token.access_token), false)
         .await?;
+    keep_credentials(dir, &s)?;
     s.shutdown();
     Ok(())
 }
@@ -220,4 +258,28 @@ pub async fn radio(session: &Session, uri: &str) -> Result<String> {
         .as_str()
         .map(String::from)
         .context("o Spotify não montou uma rádio para esta faixa")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_credentials_are_sealed_and_removed() {
+        let dir = std::env::temp_dir().join(format!("spotirust-cred-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("player")).unwrap();
+        let c = Credentials {
+            username: Some("ana".into()),
+            auth_type: AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+            auth_data: vec![1, 2, 3],
+        };
+        let old = dir.join("player/credentials.json");
+        std::fs::write(&old, serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(credentials(&dir), Some(c.clone()));
+        assert!(!old.exists() && dir.join("player/credentials.dat").exists());
+        assert_eq!(credentials(&dir), Some(c));
+        forget(&dir);
+        assert!(!has_credentials(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

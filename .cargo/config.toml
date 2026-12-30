@@ -1,0 +1,3 @@
+# Executável único, sem depender do Visual C++ instalado, e com Control Flow Guard.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static", "-Ccontrol-flow-guard"]

@@ -6,6 +6,7 @@ mod config;
 mod demo;
 mod engine;
 mod ext;
+mod guard;
 mod images;
 mod lyrics;
 mod market;
@@ -27,6 +28,7 @@ use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
     engine::init_logging();
+    guard::harden();
     let demo = std::env::args().any(|a| a == "--demo");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

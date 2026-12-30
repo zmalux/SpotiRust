@@ -8,6 +8,8 @@ pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(concat!("SpotiRust/", env!("CARGO_PKG_VERSION")))
+            // Vale também para redirecionamentos.
+            .https_only(!cfg!(test))
             .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Duration::from_secs(30))

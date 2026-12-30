@@ -1753,7 +1753,7 @@ impl App {
             }
             RowAction::OpenSite => {
                 if let Some(u) = ext::web_link(&t.uri).filter(|_| !self.is_demo())
-                    && let Err(e) = open::that_detached(u)
+                    && let Err(e) = crate::guard::open_url(&u)
                 {
                     self.toast(format!("O navegador não abriu: {e}"));
                 }

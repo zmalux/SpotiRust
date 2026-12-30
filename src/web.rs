@@ -15,6 +15,19 @@ use tokio::sync::Mutex;
 const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const WAIT: Duration = Duration::from_secs(12);
 
+/// O áudio só vem dos servidores conhecidos, mesmo que uma resposta indique outro.
+fn from_host(url: &str, hosts: &[&str]) -> Result<reqwest::Url> {
+    let u: reqwest::Url = url.parse()?;
+    let host = u.host_str().unwrap_or_default();
+    let known = hosts.iter().any(|h| host == *h || host.strip_suffix(h).is_some_and(|x| x.ends_with('.')));
+    if u.scheme() != "https" || !known {
+        bail!("servidor inesperado");
+    }
+    Ok(u)
+}
+
+const SC_HOSTS: &[&str] = &["sndcdn.com", "soundcloud.cloud", "soundcloud.com"];
+
 // YouTube
 
 struct Client {
@@ -144,7 +157,7 @@ pub async fn yt_pour(id: &str, w: &Writer) -> Result<()> {
         .flatten()
         .find(|f| f["itag"] == 140 && f["url"].is_string())
         .context("sem áudio AAC")?;
-    let url = f["url"].as_str().context("sem endereço")?;
+    let url = from_host(f["url"].as_str().context("sem endereço")?, &["googlevideo.com"])?;
     let size: Option<u64> = f["contentLength"].as_str().and_then(|n| n.parse().ok());
     let mut req = net::client().get(url).header("user-agent", VISION.agent);
     if let Some(n) = size {
@@ -327,7 +340,7 @@ fn segments(list: &str, base: &reqwest::Url) -> Result<Vec<reqwest::Url>> {
             None => Some(l),
         };
         if let Some(u) = u {
-            out.push(base.join(u)?);
+            out.push(from_host(base.join(u)?.as_str(), SC_HOSTS)?);
         }
     }
     if out.is_empty() {
@@ -341,7 +354,7 @@ pub async fn sc_pour(link: &str, w: &Writer) -> Result<()> {
     let api = sc_stream(&v).context("esta faixa só toca no app do SoundCloud")?;
     let auth = v["track_authorization"].as_str().unwrap_or_default();
     let v = sc_get(api, &[("track_authorization", auth)]).await?;
-    let res = net::client().get(v["url"].as_str().context("sem endereço")?).timeout(WAIT).send().await?.error_for_status()?;
+    let res = net::client().get(from_host(v["url"].as_str().context("sem endereço")?, SC_HOSTS)?).timeout(WAIT).send().await?.error_for_status()?;
     let base = res.url().clone();
     let parts = segments(&res.text().await?, &base)?;
     let mut got = iter(parts)
@@ -408,9 +421,11 @@ mod tests {
 
     #[test]
     fn reads_hls() {
-        let base = "https://h.net/a/list.m3u8?x=1".parse().unwrap();
-        let s = segments("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?s=1\"\n#EXTINF:9,\nseg1.m4s\n#EXTINF:9,\nhttps://o.net/2\n", &base).unwrap();
-        assert_eq!(s.iter().map(|u| u.as_str()).collect::<Vec<_>>(), ["https://h.net/a/init.mp4?s=1", "https://h.net/a/seg1.m4s", "https://o.net/2"]);
+        let base = "https://h.sndcdn.com/a/list.m3u8?x=1".parse().unwrap();
+        let s = segments("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?s=1\"\n#EXTINF:9,\nseg1.m4s\n#EXTINF:9,\nhttps://o.soundcloud.cloud/2\n", &base).unwrap();
+        assert_eq!(s.iter().map(|u| u.as_str()).collect::<Vec<_>>(), ["https://h.sndcdn.com/a/init.mp4?s=1", "https://h.sndcdn.com/a/seg1.m4s", "https://o.soundcloud.cloud/2"]);
+        assert!(segments("https://evil.net/x", &base).is_err() && segments("http://a.sndcdn.com/x", &base).is_err());
+        assert!(from_host("https://evilsndcdn.com/x", SC_HOSTS).is_err());
         assert!(segments("#EXT-X-KEY:METHOD=SAMPLE-AES\nx", &base).is_err());
     }
 }

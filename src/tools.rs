@@ -116,8 +116,14 @@ pub async fn update(home: &Path, min: Duration) -> Result<bool> {
 
 async fn install(home: &Path) -> Result<PathBuf> {
     // A soma oficial do pacote mais novo identifica a versão, sem consultar a API do GitHub.
-    let sums = net::client().get(format!("{YTDLP}/SHA2-256SUMS")).send().await?.error_for_status()?.text().await?;
-    let sum = sum_of(&sums, ASSET).context("arquivo sem soma de verificação")?;
+    let get = |f: &str| {
+        let url = format!("{YTDLP}/{f}");
+        async move { anyhow::Ok(net::client().get(url).send().await?.error_for_status()?.bytes().await?) }
+    };
+    let (sums, sig) = tokio::try_join!(get("SHA2-256SUMS"), get("SHA2-256SUMS.sig"))?;
+    signed(&sums, &sig).context("assinatura do yt-dlp")?;
+    let sums = std::str::from_utf8(&sums)?;
+    let sum = sum_of(sums, ASSET).context("arquivo sem soma de verificação")?;
     let tag = &sum[..16];
     let dir = root(home).join(format!("yt-dlp-{tag}"));
     let exe = dir.join(EXE);
@@ -170,6 +176,38 @@ async fn qjs(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Módulo RSA de 4096 bits da chave que assina as versões do yt-dlp
+/// (AC0CBBE6848D6A873464AF4E57CF65933B5A7581, publicada em yt-dlp/public.key).
+const SIGNER: &[u8] = include_bytes!("../assets/yt-dlp-key.bin");
+
+/// Confere a assinatura OpenPGP (v4, RSA, SHA-512) da lista de somas. Sem ela, quem
+/// trocasse os arquivos da release trocaria as somas junto.
+fn signed(data: &[u8], sig: &[u8]) -> Result<()> {
+    let body = match sig {
+        [0x89, a, b, rest @ ..] => rest.get(..u16::from_be_bytes([*a, *b]) as usize),
+        _ => None,
+    }
+    .context("formato desconhecido")?;
+    // Versão 4, documento binário, RSA, SHA-512.
+    if !body.starts_with(&[4, 0, 1, 10]) {
+        bail!("tipo inesperado");
+    }
+    let two = |at: usize| body.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).context("incompleta");
+    let head = 6 + two(4)?;
+    // Depois dos dados não assinados vêm dois bytes do resumo e o tamanho do número.
+    let mpi = head + 2 + two(head)? + 2;
+    let n = two(mpi)?.div_ceil(8);
+    let mut value = vec![0; SIGNER.len().checked_sub(n).context("grande demais")?];
+    value.extend_from_slice(body.get(mpi + 2..mpi + 2 + n).context("incompleta")?);
+    let mut msg = data.to_vec();
+    msg.extend_from_slice(body.get(..head).context("incompleta")?);
+    msg.extend_from_slice(&[4, 0xff]);
+    msg.extend_from_slice(&(head as u32).to_be_bytes());
+    ring::signature::RsaPublicKeyComponents { n: SIGNER, e: &[1u8, 0, 1][..] }
+        .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA512, &msg, &value)
+        .map_err(|_| anyhow::anyhow!("não confere"))
+}
+
 fn sum_of<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
     sums.lines().find_map(|l| {
         let (sum, file) = l.split_once(char::is_whitespace)?;
@@ -202,6 +240,22 @@ async fn download(url: &str, to: &Path, sum: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accepts_lists_signed_by_ytdlp() {
+        let sums = include_bytes!("../tests/fixtures/ytdlp-sums.txt");
+        let sig = include_bytes!("../tests/fixtures/ytdlp-sums.sig");
+        signed(sums, sig).unwrap();
+        let mut other = sums.to_vec();
+        other[0] ^= 1;
+        assert!(signed(&other, sig).is_err());
+        let mut bad = sig.to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(signed(sums, &bad).is_err());
+        for n in 0..sig.len() {
+            assert!(signed(sums, &sig[..n]).is_err());
+        }
+    }
 
     #[test]
     fn finds_the_exact_asset() {
