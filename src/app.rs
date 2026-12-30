@@ -5,6 +5,7 @@ use crate::{
     api::{self, Api, RemoteCmd},
     config::{Bookmark, Config},
     demo, engine,
+    ext::{self, Source},
     lyrics::{self, Lyrics},
     model::*,
     plugins::{self, Loop, SkipReason},
@@ -29,8 +30,10 @@ const MAX_FAILS: u32 = 3;
 pub enum Page {
     Login,
     Home,
-    Search(String),
+    Search(String, Source),
     Liked,
+    /// Músicas do YouTube e do SoundCloud que a pessoa curtiu.
+    External,
     Playlist(String),
     Album(String),
     Artist(String),
@@ -61,7 +64,8 @@ impl Page {
         match self {
             Page::Login => "login".into(),
             Page::Home => "home".into(),
-            Page::Search(_) => "search".into(),
+            Page::Search(..) => "search".into(),
+            Page::External => "external".into(),
             Page::Liked => "liked".into(),
             Page::Playlist(id) => format!("playlist:{id}"),
             Page::Album(_) | Page::Artist(_) => String::new(),
@@ -79,7 +83,8 @@ impl Page {
     pub fn from_nav(id: &str) -> Option<Page> {
         Some(match id {
             "home" => Page::Home,
-            "search" => Page::Search(String::new()),
+            "search" => Page::Search(String::new(), Source::Spotify),
+            "external" => Page::External,
             "liked" => Page::Liked,
             "lyrics" => Page::Lyrics,
             "queue" => Page::Queue,
@@ -138,6 +143,7 @@ pub enum RowAction {
     Radio,
     TrashSong,
     TrashArtist,
+    OpenSite,
     Remove,
 }
 
@@ -150,6 +156,7 @@ pub enum Cmd {
     Back,
     Forward,
     Search(String),
+    SetSource(Source),
     PlayRow(usize),
     PlayAll { shuffle: bool },
     OpenCard(String),
@@ -184,6 +191,8 @@ pub enum Cmd {
     Account(Result<(String, Vec<PlaylistRef>)>),
     Connected(u64, Result<engine::Local>),
     Engine(u64, engine::Event),
+    Ext(engine::Event),
+    ExtReady(u64, String, Result<Arc<[u8]>>),
     Loaded(u64, Result<PageData>),
     More(u64, Vec<TrackRef>),
     LikedState(String, bool),
@@ -196,7 +205,7 @@ pub enum Cmd {
 }
 
 pub enum UiMsg {
-    Page { view: &'static str, nav: String, data: Option<PageData>, removable: bool, can_back: bool, can_forward: bool },
+    Page { view: &'static str, nav: String, data: Option<PageData>, removable: bool, source: Source, can_back: bool, can_forward: bool },
     Append(Vec<TrackRef>),
     Loading(bool),
     Playlists(Vec<PlaylistRef>),
@@ -236,6 +245,12 @@ pub struct App {
     local: Option<engine::Local>,
     /// Muda a cada conexão, para descartar eventos de um player antigo.
     local_gen: u64,
+    ext: Option<ext::Player>,
+    ext_job: u64,
+    /// Áudio externo da faixa atual e da próxima.
+    ext_cache: Vec<(String, Arc<[u8]>)>,
+    ext_fetching: Option<String>,
+    source: Source,
     connecting: bool,
     output: Output,
     /// Muda a cada troca de saída ou comando, para ignorar leituras velhas do aparelho.
@@ -280,6 +295,11 @@ impl App {
             ui,
             local: None,
             local_gen: 0,
+            ext: None,
+            ext_job: 0,
+            ext_cache: vec![],
+            ext_fetching: None,
+            source: Source::Spotify,
             connecting: false,
             output: if demo { Output::Demo } else { Output::Local },
             remote_gen: 0,
@@ -400,18 +420,29 @@ impl App {
                 Err(e) => self.toast(format!("Não carreguei sua conta: {e:#}")),
             },
             Cmd::Connected(g, r) => self.connected(g, r),
-            Cmd::Engine(g, e) if g == self.local_gen => self.engine_event(e),
+            // Quando toca uma fonte externa, o que ainda chegar da librespot é velho, e vice-versa.
+            Cmd::Engine(g, e) if g == self.local_gen && !self.is_ext() => self.engine_event(e),
+            Cmd::Ext(e) if self.is_ext() => self.engine_event(e),
+            Cmd::Ext(_) => {}
+            Cmd::ExtReady(job, uri, r) => self.ext_ready(job, uri, r),
             Cmd::Engine(..) => {}
 
+            Cmd::Nav(Page::Search(q, _)) => self.go(Page::Search(q, self.source)),
             Cmd::Nav(p) | Cmd::OpenPage(p) => self.go(p),
             Cmd::Search(q) => {
                 let q = q.trim().to_string();
-                if matches!(self.page, Page::Search(_)) {
-                    self.page = Page::Search(q);
-                    self.show();
-                } else {
-                    self.go(Page::Search(q));
+                if let Some(src) = ext::source_of_link(&q) {
+                    self.source = src;
                 }
+                self.search(q);
+            }
+            Cmd::SetSource(src) => {
+                self.source = src;
+                let q = match &self.page {
+                    Page::Search(q, _) => q.clone(),
+                    _ => String::new(),
+                };
+                self.search(q);
             }
             Cmd::Back => {
                 if let Some(p) = self.back.pop() {
@@ -456,6 +487,9 @@ impl App {
             Cmd::Row(i, a) => self.row_action(i, a),
             Cmd::AddToPlaylist(i, id) => {
                 let Some(t) = self.tracks.get(i).cloned() else { return };
+                if Source::of(&t.uri) != Source::Spotify {
+                    return self.toast("Playlists do Spotify só aceitam músicas do Spotify.");
+                }
                 let name = self.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
                 if self.is_demo() {
                     self.toast(format!("Adicionada a {name}"));
@@ -679,6 +713,8 @@ impl App {
             return;
         }
         self.local = None;
+        self.ext = None;
+        self.ext_cache.clear();
         self.local_gen += 1;
         self.connecting = false;
         self.remote_gen += 1;
@@ -778,6 +814,16 @@ impl App {
         self.show();
     }
 
+    fn search(&mut self, q: String) {
+        let p = Page::Search(q, self.source);
+        if matches!(self.page, Page::Search(..)) {
+            self.page = p;
+            self.show();
+        } else {
+            self.go(p);
+        }
+    }
+
     fn show(&mut self) {
         self.page_gen += 1;
         self.tracks.clear();
@@ -796,6 +842,20 @@ impl App {
         }
         let (g, page, tx) = (self.page_gen, self.page.clone(), self.tx.clone());
         let session = self.local.as_ref().map(|l| l.session());
+        if let Page::Search(q, src @ (Source::YouTube | Source::SoundCloud)) = page {
+            let home = self.dir.clone();
+            tokio::spawn(async move {
+                let r = ext::search(&home, src, &q).await.map(|(title, tracks)| PageData {
+                    title: "Buscar".into(),
+                    subtitle: if title.is_empty() { format!("“{q}” no {}", src.name()) } else { title },
+                    tracks,
+                    empty: "Nada encontrado.".into(),
+                    ..Default::default()
+                });
+                let _ = tx.send(Cmd::Loaded(g, r));
+            });
+            return;
+        }
         let Some(api) = self.api.clone() else { return };
         tokio::spawn(async move {
             let r = load_page(&api, session, &page).await;
@@ -826,6 +886,7 @@ impl App {
             nav: self.page.nav_id(),
             data,
             removable: matches!(self.page, Page::Bookmarks | Page::Trash),
+            source: self.source,
             can_back: !self.back.is_empty(),
             can_forward: !self.forward.is_empty(),
         });
@@ -845,9 +906,12 @@ impl App {
     /// Páginas que não dependem da rede.
     fn local_page(&self) -> Option<PageData> {
         Some(match &self.page {
-            Page::Search(q) if q.is_empty() => PageData {
+            Page::Search(q, src) if q.is_empty() => PageData {
                 title: "Buscar".into(),
-                empty: "Digite uma música, artista, álbum ou playlist.".into(),
+                empty: match src {
+                    Source::Spotify => "Digite uma música, artista, álbum ou playlist.".into(),
+                    s => format!("Digite uma música ou cole um link do {}.", s.name()),
+                },
                 ..Default::default()
             },
             Page::Queue => PageData {
@@ -855,6 +919,13 @@ impl App {
                 subtitle: "A seguir".into(),
                 tracks: self.queue.upcoming(200),
                 empty: "Nada na fila. Use o botão direito numa música para adicionar.".into(),
+                ..Default::default()
+            },
+            Page::External => PageData {
+                title: "YouTube e SoundCloud".into(),
+                subtitle: "Curtidas salvas neste computador".into(),
+                tracks: self.cfg.external.iter().cloned().map(Arc::new).collect(),
+                empty: "Busque no YouTube ou no SoundCloud e curta uma música para ela aparecer aqui.".into(),
                 ..Default::default()
             },
             Page::Bookmarks => PageData {
@@ -905,6 +976,80 @@ impl App {
     }
 
     // Reprodução
+
+    fn is_ext(&self) -> bool {
+        self.queue.current().is_some_and(|t| Source::of(&t.uri) != Source::Spotify)
+    }
+
+    /// Player que está com a faixa atual: `play`, `pause`, `seek`.
+    fn on_player(&self, spotify: impl Fn(&engine::Local), external: impl Fn(&ext::Player)) {
+        if self.is_ext() {
+            if let Some(e) = &self.ext {
+                external(e);
+            }
+        } else if let Some(l) = &self.local {
+            spotify(l);
+        }
+    }
+
+    fn load_ext(&mut self, t: &TrackRef, pos: u32) {
+        if let Some(l) = &self.local {
+            l.stop();
+        }
+        self.ext_job += 1;
+        self.awaiting_id = true;
+        if let Some((_, data)) = self.ext_cache.iter().find(|(u, _)| *u == t.uri) {
+            let data = data.clone();
+            let (tx, volume) = (self.tx.clone(), self.cfg.volume);
+            self.ext
+                .get_or_insert_with(|| ext::Player::new(volume, move |e| drop(tx.send(Cmd::Ext(e)))))
+                .load(self.ext_job, data, pos);
+            return;
+        }
+        if let Some(e) = &self.ext {
+            e.stop();
+        }
+        self.toast(format!("Abrindo do {}…", Source::of(&t.uri).name()));
+        if self.ext_fetching.as_deref() != Some(&t.uri) {
+            self.fetch_ext(t.uri.clone());
+        }
+    }
+
+    fn fetch_ext(&mut self, uri: String) {
+        self.ext_fetching = Some(uri.clone());
+        let (home, tx, job) = (self.dir.clone(), self.tx.clone(), self.ext_job);
+        tokio::spawn(async move {
+            let r = ext::fetch(&home, &uri).await;
+            let _ = tx.send(Cmd::ExtReady(job, uri, r));
+        });
+    }
+
+    fn ext_ready(&mut self, job: u64, uri: String, r: Result<Arc<[u8]>>) {
+        if self.ext_fetching.as_ref() == Some(&uri) {
+            self.ext_fetching = None;
+        }
+        let wanted = self.queue.current().filter(|t| t.uri == uri).cloned();
+        match r {
+            Ok(data) => {
+                let next = self.queue.upcoming(1).first().is_some_and(|t| t.uri == uri);
+                if wanted.is_none() && !next {
+                    return;
+                }
+                let now = self.queue.current().map(|t| t.uri.clone());
+                self.ext_cache.retain(|(u, _)| *u != uri && Some(u) == now.as_ref());
+                self.ext_cache.push((uri, data));
+                if let Some(t) = wanted.filter(|_| self.playing && !self.loaded && matches!(self.output, Output::Local)) {
+                    self.load_ext(&t, self.pos_ms);
+                }
+            }
+            Err(e) if wanted.is_some() => {
+                self.playing = false;
+                self.send_progress();
+                self.toast(format!("{e:#}"));
+            }
+            Err(e) => log::info!("pré-carga (pedido {job}): {e:#}"),
+        }
+    }
 
     fn plugin(&self, id: &str) -> bool {
         self.cfg.plugin_on(id)
@@ -993,9 +1138,7 @@ impl App {
         self.set_position(0);
         match &self.output {
             Output::Local => {
-                if let Some(l) = &self.local {
-                    l.stop();
-                }
+                self.on_player(|l| l.stop(), |e| e.stop());
             }
             Output::Remote(_) => self.remote(RemoteCmd::Pause),
             Output::Demo => {}
@@ -1019,8 +1162,16 @@ impl App {
         self.loaded = false;
         match &self.output {
             Output::Demo => self.loaded = true,
+            Output::Remote(_) if self.is_ext() => {
+                self.playing = false;
+                self.toast("Músicas de fora do Spotify só tocam neste computador. Troque em Configurações.");
+            }
+            Output::Local if self.is_ext() => self.load_ext(&t, pos),
             Output::Local => match &self.local {
                 Some(l) if !l.is_dead() => {
+                    if let Some(e) = &self.ext {
+                        e.stop();
+                    }
                     self.awaiting_id = true;
                     if let Err(e) = l.load(&t.uri, pos) {
                         self.playing = false;
@@ -1037,6 +1188,7 @@ impl App {
                 self.loaded = true;
                 let uris: Vec<String> = std::iter::once(t.uri.clone())
                     .chain(self.queue.upcoming(49).iter().map(|t| t.uri.clone()))
+                    .filter(|u| Source::of(u) == Source::Spotify)
                     .collect();
                 self.spawn_api(|api| async move { api.remote_play(&id, &uris, pos).await.map(|_| None) });
             }
@@ -1053,6 +1205,11 @@ impl App {
         self.send(UiMsg::Liked(false));
         self.show_lyrics(Some(Lyrics::default()));
         let Some(t) = t else { return };
+        if self.is_ext() {
+            self.liked = self.cfg.external.iter().any(|e| e.uri == t.uri);
+            self.send(UiMsg::Liked(self.liked));
+            return self.fetch_lyrics();
+        }
         let uri = t.uri.clone();
         self.spawn_api(|api| async move {
             // O coração é acessório: uma falha aqui não merece aviso.
@@ -1069,7 +1226,10 @@ impl App {
         if self.is_demo() {
             return self.show_lyrics(Some(demo::lyrics()));
         }
-        let (tx, session) = (self.tx.clone(), self.local.as_ref().map(|l| l.session()));
+        let (tx, session) = (
+            self.tx.clone(),
+            self.local.as_ref().filter(|_| !self.is_ext()).map(|l| l.session()),
+        );
         tokio::spawn(async move {
             let l = lyrics::fetch(session, &t).await;
             let _ = tx.send(Cmd::GotLyrics(t.uri.clone(), l));
@@ -1110,14 +1270,16 @@ impl App {
         let pos = self.position();
         self.set_position(pos);
         self.playing = !self.playing;
-        let dead = matches!(self.output, Output::Local) && self.local.as_ref().is_none_or(|l| l.is_dead());
+        let dead = matches!(self.output, Output::Local) && !self.is_ext() && self.local.as_ref().is_none_or(|l| l.is_dead());
         if self.playing && (!self.loaded || dead) {
             self.load_current(pos);
         } else {
             match &self.output {
                 Output::Local => {
-                    if let Some(l) = &self.local {
-                        if self.playing { l.play() } else { l.pause() }
+                    if self.playing {
+                        self.on_player(|l| l.play(), |e| e.play());
+                    } else {
+                        self.on_player(|l| l.pause(), |e| e.pause());
                     }
                 }
                 Output::Remote(_) => self.remote(if self.playing { RemoteCmd::Resume } else { RemoteCmd::Pause }),
@@ -1133,8 +1295,8 @@ impl App {
         self.set_position(ms);
         match &self.output {
             Output::Local => {
-                if let (Some(l), true) = (&self.local, self.loaded) {
-                    l.seek(ms);
+                if self.loaded {
+                    self.on_player(|l| l.seek(ms), |e| e.seek(ms));
                 }
             }
             Output::Remote(_) => self.remote(RemoteCmd::Seek(ms)),
@@ -1148,6 +1310,9 @@ impl App {
         self.cfg.volume = v.clamp(0.0, 1.0);
         if let Some(l) = &self.local {
             l.volume(self.cfg.volume);
+        }
+        if let Some(e) = &self.ext {
+            e.volume(self.cfg.volume);
         }
         if matches!(self.output, Output::Remote(_)) {
             self.remote(RemoteCmd::Volume((self.cfg.volume * 100.0).round() as u8));
@@ -1196,6 +1361,7 @@ impl App {
                 if let (Some(l), Some(t)) = (&self.local, next.first())
                     && self.queue.repeat != Repeat::One
                     && self.skip_reason(t).is_none()
+                    && Source::of(&t.uri) == Source::Spotify
                 {
                     l.preload(&t.uri);
                 }
@@ -1255,8 +1421,24 @@ impl App {
             self.play_from(t, false);
             return;
         }
+        self.prefetch(pos);
         self.send_progress();
         self.send_lyric_line();
+    }
+
+    /// Baixa a próxima faixa externa pouco antes de ela começar.
+    fn prefetch(&mut self, pos: u32) {
+        let near = self.queue.current().is_some_and(|t| pos + 25_000 >= t.duration_ms);
+        if !near || self.ext_fetching.is_some() || !matches!(self.output, Output::Local) || self.queue.repeat == Repeat::One {
+            return;
+        }
+        if let Some(t) = self.queue.upcoming(1).first()
+            && Source::of(&t.uri) != Source::Spotify
+            && self.skip_reason(t).is_none()
+            && !self.ext_cache.iter().any(|(u, _)| *u == t.uri)
+        {
+            self.fetch_ext(t.uri.clone());
+        }
     }
 
     fn set_device(&mut self, id: String) {
@@ -1265,11 +1447,7 @@ impl App {
         }
         let (pos, was) = (self.position(), self.playing);
         match &self.output {
-            Output::Local => {
-                if let Some(l) = &self.local {
-                    l.stop();
-                }
-            }
+            Output::Local => self.on_player(|l| l.stop(), |e| e.stop()),
             Output::Remote(old) if *old != id && was => self.remote(RemoteCmd::Pause),
             _ => {}
         }
@@ -1321,6 +1499,13 @@ impl App {
             self.send(UiMsg::Liked(on));
             self.publish();
         }
+        if Source::of(&t.uri) != Source::Spotify {
+            self.cfg.external.retain(|e| e.uri != t.uri);
+            if on {
+                self.cfg.external.insert(0, (**t).clone());
+            }
+            return self.save();
+        }
         let uri = t.uri.clone();
         let tx = self.tx.clone();
         self.spawn_api(|api| async move {
@@ -1357,6 +1542,19 @@ impl App {
             RowAction::Artist => {
                 if let Some(p) = t.artists.first().and_then(|a| Page::from_uri(&a.uri)) {
                     self.go(p);
+                }
+            }
+            RowAction::Radio if Source::of(&t.uri) != Source::Spotify => {
+                self.toast("A rádio só funciona com músicas do Spotify.");
+            }
+            RowAction::OpenSite => {
+                let url = ext::link(&t.uri).or_else(|| {
+                    split_uri(&t.uri).map(|(kind, id)| format!("https://open.spotify.com/{kind}/{id}"))
+                });
+                if let Some(u) = url.filter(|_| !self.is_demo())
+                    && let Err(e) = open::that_detached(u)
+                {
+                    self.toast(format!("O navegador não abriu: {e}"));
                 }
             }
             RowAction::Radio => {
@@ -1515,7 +1713,7 @@ async fn load_page(
                 ..Default::default()
             }
         }
-        Page::Search(q) => {
+        Page::Search(q, _) => {
             let (tracks, cards) = api.search(q).await?;
             PageData {
                 title: "Buscar".into(),
@@ -1630,7 +1828,7 @@ fn demo_page(page: &Page, lists: &[PlaylistRef]) -> PageData {
             tracks: demo::tracks(0, 50),
             ..base
         },
-        Page::Search(q) => PageData {
+        Page::Search(q, _) => PageData {
             title: "Buscar".into(),
             subtitle: format!("Resultados para “{q}”"),
             cards: demo::albums(),
@@ -1814,5 +2012,48 @@ mod tests {
         let mut r = Rig::new("login");
         r.app.handle(Cmd::Login("não é um id".into()));
         assert!(r.app.cfg.client_id.is_empty());
+    }
+
+    fn outside(id: &str) -> TrackRef {
+        Arc::new(Track { uri: format!("youtube:{id}"), name: id.into(), duration_ms: 60_000, ..Default::default() })
+    }
+
+    #[tokio::test]
+    async fn outside_songs_are_liked_locally() {
+        let mut r = Rig::new("extlike");
+        r.app.queue.load(vec![outside("a")], Some(0));
+        r.app.begin(0);
+        r.app.handle(Cmd::Like(None));
+        assert_eq!(Config::load(&r.dir).external[0].uri, "youtube:a");
+        r.app.handle(Cmd::Nav(Page::External));
+        r.app.handle(Cmd::PlayRow(0));
+        assert!(r.app.liked);
+        r.app.handle(Cmd::Like(None));
+        assert!(r.app.cfg.external.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outside_audio_is_cached_for_current_and_next_only() {
+        let mut r = Rig::new("extcache");
+        r.app.queue.load(vec![outside("a"), outside("b"), outside("c")], Some(0));
+        r.app.begin(0);
+        let bytes: Arc<[u8]> = Arc::from(&b"x"[..]);
+        for id in ["a", "b", "c"] {
+            r.app.handle(Cmd::ExtReady(0, format!("youtube:{id}"), Ok(bytes.clone())));
+        }
+        let kept: Vec<_> = r.app.ext_cache.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(kept, ["youtube:a", "youtube:b"]);
+        // Um evento atrasado do player do Spotify não mexe na faixa externa.
+        r.app.handle(Cmd::Engine(r.app.local_gen, engine::Event::Paused(5)));
+        assert!(r.app.playing);
+    }
+
+    #[tokio::test]
+    async fn pasted_links_pick_the_source() {
+        let mut r = Rig::new("link");
+        r.app.handle(Cmd::Search("https://soundcloud.com/a/b".into()));
+        assert_eq!(r.app.page, Page::Search("https://soundcloud.com/a/b".into(), Source::SoundCloud));
+        r.app.handle(Cmd::SetSource(Source::Spotify));
+        assert!(matches!(r.app.page, Page::Search(_, Source::Spotify)));
     }
 }

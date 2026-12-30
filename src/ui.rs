@@ -238,7 +238,8 @@ fn strings(v: Vec<String>) -> ModelRc<SharedString> {
 fn apply(ui: &Rc<Ui>, m: UiMsg) {
     let w = &ui.win;
     match m {
-        UiMsg::Page { view, nav, data, removable, can_back, can_forward } => {
+        UiMsg::Page { view, nav, data, removable, source, can_back, can_forward } => {
+            w.set_search_source(source as i32);
             let d = data.unwrap_or_default();
             w.set_view(view.into());
             w.set_nav(nav.into());
@@ -429,7 +430,7 @@ pub fn sender() -> UiFn {
     })
 }
 
-const NAV: &[&str] = &["home", "search", "liked", "queue", "lyrics", "releases", "bookmarks", "trash", "plugins", "themes", "settings"];
+const NAV: &[&str] = &["home", "search", "liked", "external", "queue", "lyrics", "releases", "bookmarks", "trash", "plugins", "themes", "settings"];
 
 fn toggle_full(w: &AppWindow) {
     let on = !w.get_full();
@@ -524,6 +525,7 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
         }};
     }
     on!(on_search, |q| Cmd::Search(q.into()));
+    on!(on_set_source, |i| Cmd::SetSource(crate::ext::Source::from_index(i)));
     on!(on_play_row, |i| Cmd::PlayRow(i as usize));
     on!(on_add_to_playlist, |i, id| Cmd::AddToPlaylist(i as usize, id.into()));
     on!(on_open_card, |u| Cmd::OpenCard(u.into()));
@@ -559,6 +561,7 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             "radio" => RowAction::Radio,
             "trash-song" => RowAction::TrashSong,
             "trash-artist" => RowAction::TrashArtist,
+            "site" => RowAction::OpenSite,
             "remove" => RowAction::Remove,
             _ => return,
         };

@@ -169,6 +169,7 @@ export component AppWindow inherits Window {
     in property <string> page-subtitle;
     in property <image> page-cover;
     in property <bool> has-page-cover;
+    in property <int> search-source; // 0 Spotify, 1 YouTube, 2 SoundCloud
     in property <bool> page-grid;
     in property <bool> page-removable;
     in property <bool> loading;
@@ -226,6 +227,7 @@ export component AppWindow inherits Window {
     callback action(string);
     callback go(string);
     callback search(string);
+    callback set-source(int);
     callback play-row(int);
     callback row-action(int, string);
     callback add-to-playlist(int, string);
@@ -341,6 +343,7 @@ export component AppWindow inherits Window {
                         NavItem { icon: @image-url("../assets/icons/home.svg"); text: "Início"; active: root.nav == "home"; clicked => { root.go("home"); } }
                         NavItem { icon: @image-url("../assets/icons/search.svg"); text: "Buscar"; active: root.nav == "search"; clicked => { root.go("search"); root.action("focus-search"); } }
                         NavItem { icon: @image-url("../assets/icons/heart.svg"); text: "Músicas curtidas"; active: root.nav == "liked"; clicked => { root.go("liked"); } }
+                        NavItem { icon: @image-url("../assets/icons/cloud.svg"); text: "YouTube e SoundCloud"; active: root.nav == "external"; clicked => { root.go("external"); } }
                         NavItem { icon: @image-url("../assets/icons/queue.svg"); text: "Fila"; active: root.nav == "queue"; clicked => { root.go("queue"); } }
                         if root.on-lyrics: NavItem { icon: @image-url("../assets/icons/lyrics.svg"); text: "Letra"; active: root.nav == "lyrics"; clicked => { root.go("lyrics"); } }
                         if root.on-releases: NavItem { icon: @image-url("../assets/icons/releases.svg"); text: "Lançamentos"; active: root.nav == "releases"; clicked => { root.go("releases"); } }
@@ -378,7 +381,7 @@ export component AppWindow inherits Window {
                         IconButton { icon: @image-url("../assets/icons/back.svg"); label: "Voltar"; enabled: root.can-back; clicked => { root.action("back"); } }
                         IconButton { icon: @image-url("../assets/icons/forward.svg"); label: "Avançar"; enabled: root.can-forward; clicked => { root.action("forward"); } }
                         search-field := Field {
-                            placeholder: "Buscar músicas, artistas, álbuns e playlists";
+                            placeholder: "Buscar ou colar um link";
                             horizontal-stretch: 1;
                             max-width: 460px;
                             accepted(t) => { root.search(t); keys.focus(); }
@@ -412,7 +415,13 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                     PageTitle { text: root.page-title; }
                                     Text { text: root.page-subtitle; color: Theme.subtext; overflow: elide; }
-                                    if root.rows.length > 0 && !root.page-removable && root.nav != "queue": HorizontalLayout {
+                                    if root.nav == "search": HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 10px;
+                                        padding-top: 6px;
+                                        for name[i] in ["Spotify", "YouTube", "SoundCloud"]: TextButton { text: name; primary: root.search-source == i; clicked => { root.set-source(i); } }
+                                    }
+                                    if root.nav != "search" && root.rows.length > 0 && !root.page-removable && root.nav != "queue": HorizontalLayout {
                                         alignment: start;
                                         spacing: 10px;
                                         padding-top: 6px;
@@ -463,6 +472,7 @@ export component AppWindow inherits Window {
                                                     activated => { root.add-to-playlist(i, p.id); }
                                                 }
                                             }
+                                            if !root.page-removable: MenuItem { title: "Abrir no site"; activated => { root.row-action(i, "site"); } }
                                             if !root.page-removable: MenuItem { title: "Ir para o álbum"; activated => { root.row-action(i, "album"); } }
                                             if !root.page-removable: MenuItem { title: "Ir para o artista"; activated => { root.row-action(i, "artist"); } }
                                             if !root.page-removable: MenuItem { title: "Rádio da música"; activated => { root.row-action(i, "radio"); } }
@@ -501,6 +511,7 @@ export component AppWindow inherits Window {
                                                     alignment: center;
                                                     horizontal-stretch: 3;
                                                     preferred-width: 0;
+                                                    min-width: 0;
                                                     spacing: 2px;
                                                     Text { text: r.title; overflow: elide; color: r.playing ? Theme.button : Theme.text; font-weight: r.playing ? 600 : 400; }
                                                     HorizontalLayout {

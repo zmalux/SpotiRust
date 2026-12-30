@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod demo;
 mod engine;
+mod ext;
 mod images;
 mod lyrics;
 mod model;

@@ -26,6 +26,8 @@ pub struct Config {
     pub bookmarks: Vec<Bookmark>,
     /// uri -> nome, para a tela da lixeira não precisar consultar a API.
     pub trash: BTreeMap<String, String>,
+    /// Curtidas do YouTube e do SoundCloud, que não cabem na conta do Spotify.
+    pub external: Vec<Track>,
 }
 
 impl Default for Config {
@@ -39,6 +41,7 @@ impl Default for Config {
             plugins: BTreeMap::new(),
             bookmarks: vec![],
             trash: BTreeMap::new(),
+            external: vec![],
         }
     }
 }
