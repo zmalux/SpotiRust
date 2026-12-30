@@ -816,7 +816,7 @@ export component AppWindow inherits Window {
                                 IconButton { icon: root.liked ? @image-url("../assets/icons/heart-full.svg") : @image-url("../assets/icons/heart.svg"); label: root.liked ? "Remover das curtidas" : "Curtir"; icon-size: 20px; active: root.liked; clicked => { root.action("like"); } }
                             }
                         }
-                        if root.now-outside: Text { text: "O Spotify recusou o áudio. Tocando pelo YouTube."; color: Theme.sidebar-text.with-alpha(70%); font-size: 12px; wrap: word-wrap; }
+                        if root.now-outside: Text { text: "Tocando pelo YouTube"; color: Theme.sidebar-text.with-alpha(70%); font-size: 12px; wrap: word-wrap; }
                         Rectangle {
                             vertical-stretch: 1;
                             min-height: 0;

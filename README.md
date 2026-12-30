@@ -25,7 +25,7 @@ Medido em 30/12/2026 num PC com Windows, na versão 0.2:
 | --- | --- | --- | --- |
 | Modo de demonstração, com capas e listas | 11,4 MB | 29,6 MB | 0% |
 
-A RAM privada é o que só o app ocupa. O conjunto de trabalho soma partes que o Windows compartilha com outros programas. O consumo com a conta conectada e música tocando ainda não foi medido, e deve ser maior.
+A RAM privada é o que só o app ocupa. O conjunto de trabalho soma partes que o Windows compartilha com outros programas. Com a conta conectada e depois de alguns minutos de uso, foram 36,4 MB privados e 63,9 MB de conjunto de trabalho.
 
 O que mantém o consumo baixo:
 

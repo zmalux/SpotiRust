@@ -18,6 +18,8 @@ mod theme;
 mod tools;
 mod ui;
 mod web;
+#[cfg(windows)]
+mod win;
 mod wnp;
 
 use slint::ComponentHandle;
@@ -38,6 +40,7 @@ fn main() -> anyhow::Result<()> {
     let _ = tx.send(app::Cmd::Start);
 
     win.show()?;
+    ui::icons();
     // Só termina com quit_event_loop, para fechar a janela da letra não encerrar o app.
     slint::run_event_loop_until_quit()?;
 

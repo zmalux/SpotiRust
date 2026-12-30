@@ -536,6 +536,7 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
                             slint::CloseRequestResponse::HideWindow
                         });
                         let _ = p.show();
+                        icons();
                         *ui.popup.borrow_mut() = Some(p);
                         repaint(ui);
                         sync_popup(ui);
@@ -884,6 +885,14 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
         }))
     });
     Ok(win)
+}
+
+/// A janela só existe depois que o laço de eventos começa, então espera um instante.
+pub fn icons() {
+    #[cfg(windows)]
+    for ms in [0, 300, 1500] {
+        Timer::single_shot(Duration::from_millis(ms), crate::win::set_icons);
+    }
 }
 
 /// Libera janelas e imagens antes de a thread terminar.

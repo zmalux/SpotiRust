@@ -27,6 +27,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 const MAX_TRACKS: usize = 5000;
 /// Faixas seguidas que podem falhar antes de parar em vez de percorrer a fila toda.
 const MAX_FAILS: u32 = 3;
+/// Depois de uma recusa, tempo até tentar o áudio do Spotify de novo.
+const RETRY_KEY: u64 = 7 * 24 * 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
@@ -253,6 +259,10 @@ enum Output {
     Remote(String),
 }
 
+fn refused_recently(at: u64, now: u64) -> bool {
+    at > 0 && now.saturating_sub(at) < RETRY_KEY
+}
+
 /// Quando parar sozinho.
 #[derive(Clone, Copy, PartialEq)]
 enum Sleep {
@@ -327,6 +337,7 @@ impl App {
         if !themes.iter().any(|(n, _)| *n == cfg.theme) {
             cfg.theme = theme::DEFAULT_THEME.into();
         }
+        let key_refused = refused_recently(cfg.refused_at, unix_now());
         let mut queue = Queue::default();
         queue.repeat = Repeat::Off;
         App {
@@ -348,7 +359,7 @@ impl App {
             ext_cache: vec![],
             ext_fetching: None,
             via_ext: false,
-            key_refused: false,
+            key_refused,
             failed_uri: String::new(),
             source: Source::Spotify,
             connecting: false,
@@ -657,6 +668,11 @@ impl App {
             }
             Cmd::SetSubstitute(on) => {
                 self.cfg.substitute = on;
+                if !on {
+                    // Desligar também serve para tentar o áudio do Spotify de novo.
+                    self.key_refused = false;
+                    self.cfg.refused_at = 0;
+                }
                 self.save();
                 self.send(UiMsg::Settings { bitrate: self.cfg.bitrate, normalisation: self.cfg.normalisation, substitute: on });
             }
@@ -1552,7 +1568,9 @@ impl App {
         if local && self.cfg.substitute && let Some(t) = self.queue.current().cloned() {
             if refused {
                 self.key_refused = true;
-                self.toast("O Spotify recusou o áudio desta conta. Vou tocar as mesmas músicas pelo YouTube.");
+                self.cfg.refused_at = unix_now();
+                self.save();
+                self.toast("O Spotify não libera o áudio desta conta para este app. A partir de agora as músicas abrem direto pelo YouTube.");
             }
             self.failed_uri = t.uri.clone();
             self.load_current(self.pos_ms);
@@ -2258,7 +2276,8 @@ mod tests {
         assert!(r.app.opens_outside(&demo::track(0)) && !r.app.opens_outside(&demo::track(1)));
         r.app.key_refused = true;
         assert!(r.app.opens_outside(&demo::track(1)));
-        r.app.cfg.substitute = false;
+        r.app.handle(Cmd::SetSubstitute(false));
+        assert!(refused_recently(100, 200) && !refused_recently(0, 5) && !refused_recently(1, RETRY_KEY + 2));
         assert!(!r.app.opens_outside(&demo::track(0)));
         assert!(r.app.opens_outside(&outside("a")));
     }
