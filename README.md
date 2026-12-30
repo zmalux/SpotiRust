@@ -19,13 +19,13 @@ Para conhecer sem conta, rode `spotirust.exe --demo`.
 
 ## Memória
 
-Medido em 30/12/2026 num PC com Windows, na versão 0.2:
+Medido em 30/12/2026 num PC com Windows, na versão 0.3:
 
 | | RAM privada | Conjunto de trabalho | CPU parada |
 | --- | --- | --- | --- |
-| Modo de demonstração, com capas e listas | 11,4 MB | 29,6 MB | 0% |
+| Modo de demonstração, com capas e listas | 11,8 MB | 28,9 MB | 0% |
 
-A RAM privada é o que só o app ocupa. O conjunto de trabalho soma partes que o Windows compartilha com outros programas. Com a conta conectada e depois de alguns minutos de uso, foram 36,4 MB privados e 63,9 MB de conjunto de trabalho.
+A RAM privada é o que só o app ocupa. O conjunto de trabalho soma partes que o Windows compartilha com outros programas. Na versão 0.2, com a conta conectada e depois de alguns minutos de uso, foram 36,4 MB privados e 63,9 MB de conjunto de trabalho. Um clipe aberto em 720p soma uns 35 MB, medido no Linux.
 
 O que mantém o consumo baixo:
 
