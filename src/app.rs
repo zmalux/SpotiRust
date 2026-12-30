@@ -10,6 +10,7 @@ use crate::{
     model::*,
     plugins::{self, Loop, SkipReason},
     queue::{Queue, Repeat},
+    stream::AudioRef,
     theme::{self, Palette},
     wnp,
 };
@@ -192,7 +193,7 @@ pub enum Cmd {
     Connected(u64, Result<engine::Local>),
     Engine(u64, engine::Event),
     Ext(engine::Event),
-    ExtReady(u64, String, Result<Arc<[u8]>>),
+    ExtReady(String, Result<AudioRef>),
     Loaded(u64, Result<PageData>),
     More(u64, Vec<TrackRef>),
     LikedState(String, bool),
@@ -248,8 +249,14 @@ pub struct App {
     ext: Option<ext::Player>,
     ext_job: u64,
     /// Áudio externo da faixa atual e da próxima.
-    ext_cache: Vec<(String, Arc<[u8]>)>,
+    ext_cache: Vec<(String, AudioRef)>,
     ext_fetching: Option<String>,
+    /// A faixa atual, do Spotify, está saindo pelo YouTube.
+    via_ext: bool,
+    /// O Spotify já recusou o áudio desta conta desde que o app abriu.
+    key_refused: bool,
+    /// Faixa que falhou no Spotify e merece uma tentativa pelo YouTube.
+    failed_uri: String,
     source: Source,
     connecting: bool,
     /// A página atual espera a conexão para carregar.
@@ -301,6 +308,9 @@ impl App {
             ext_job: 0,
             ext_cache: vec![],
             ext_fetching: None,
+            via_ext: false,
+            key_refused: false,
+            failed_uri: String::new(),
             source: Source::Spotify,
             connecting: false,
             waiting_api: false,
@@ -422,16 +432,16 @@ impl App {
             },
             Cmd::Connected(g, r) => self.connected(g, r),
             // Quando toca uma fonte externa, o que ainda chegar da librespot é velho, e vice-versa.
-            Cmd::Engine(g, e) if g == self.local_gen && !self.is_ext() => self.engine_event(e),
-            Cmd::Ext(e) if self.is_ext() => self.engine_event(e),
+            Cmd::Engine(g, e) if g == self.local_gen && !self.on_ext() => self.engine_event(e),
+            Cmd::Ext(e) if self.on_ext() => self.engine_event(e),
             Cmd::Ext(_) => {}
-            Cmd::ExtReady(job, uri, r) => self.ext_ready(job, uri, r),
+            Cmd::ExtReady(uri, r) => self.ext_ready(uri, r),
             Cmd::Engine(..) => {}
 
             Cmd::Nav(Page::Search(q, _)) => self.go(Page::Search(q, self.source)),
             Cmd::Nav(p) | Cmd::OpenPage(p) => self.go(p),
             Cmd::Search(q) => {
-                let q = q.trim().to_string();
+                let q = ext::clean(&q);
                 if let Some(src) = ext::source_of_link(&q) {
                     self.source = src;
                 }
@@ -977,9 +987,19 @@ impl App {
         self.queue.current().is_some_and(|t| Source::of(&t.uri) != Source::Spotify)
     }
 
+    /// O player externo está com a faixa atual.
+    fn on_ext(&self) -> bool {
+        self.is_ext() || self.via_ext
+    }
+
+    /// A faixa vem de fora do Spotify, por origem ou por recusa.
+    fn opens_outside(&self, t: &Track) -> bool {
+        Source::of(&t.uri) != Source::Spotify || (self.cfg.substitute && (self.key_refused || t.uri == self.failed_uri))
+    }
+
     /// Player que está com a faixa atual: `play`, `pause`, `seek`.
     fn on_player(&self, spotify: impl Fn(&engine::Local), external: impl Fn(&ext::Player)) {
-        if self.is_ext() {
+        if self.on_ext() {
             if let Some(e) = &self.ext {
                 external(e);
             }
@@ -1005,22 +1025,30 @@ impl App {
         if let Some(e) = &self.ext {
             e.stop();
         }
-        self.toast(format!("Abrindo do {}…", Source::of(&t.uri).name()));
         if self.ext_fetching.as_deref() != Some(&t.uri) {
-            self.fetch_ext(t.uri.clone());
+            self.fetch_ext(t.clone());
         }
     }
 
-    fn fetch_ext(&mut self, uri: String) {
-        self.ext_fetching = Some(uri.clone());
-        let (home, tx, job) = (self.dir.clone(), self.tx.clone(), self.ext_job);
+    fn fetch_ext(&mut self, t: TrackRef) {
+        self.ext_fetching = Some(t.uri.clone());
+        let (home, tx) = (self.dir.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let r = ext::fetch(&home, &notifier(&tx), &uri).await;
-            let _ = tx.send(Cmd::ExtReady(job, uri, r));
+            let notify: Arc<ext::Notify> = Arc::new(notifier(&tx));
+            let work = ext::open(&home, notify.clone(), &t);
+            tokio::pin!(work);
+            let r = match tokio::time::timeout(Duration::from_secs(3), &mut work).await {
+                Ok(r) => r,
+                Err(_) => {
+                    notify("Procurando esta música…");
+                    work.await
+                }
+            };
+            let _ = tx.send(Cmd::ExtReady(t.uri.clone(), r));
         });
     }
 
-    fn ext_ready(&mut self, job: u64, uri: String, r: Result<Arc<[u8]>>) {
+    fn ext_ready(&mut self, uri: String, r: Result<AudioRef>) {
         if self.ext_fetching.as_ref() == Some(&uri) {
             self.ext_fetching = None;
         }
@@ -1038,12 +1066,8 @@ impl App {
                     self.load_ext(&t, self.pos_ms);
                 }
             }
-            Err(e) if wanted.is_some() => {
-                self.playing = false;
-                self.send_progress();
-                self.toast(format!("{e:#}"));
-            }
-            Err(e) => log::info!("pré-carga (pedido {job}): {e:#}"),
+            Err(e) if wanted.is_some() => self.give_up(format!("{e:#}")),
+            Err(e) => log::info!("pré-carga: {e:#}"),
         }
     }
 
@@ -1156,13 +1180,14 @@ impl App {
         let Some(t) = self.queue.current().cloned() else { return };
         self.set_position(pos);
         self.loaded = false;
+        self.via_ext = matches!(self.output, Output::Local) && !self.is_ext() && self.opens_outside(&t);
         match &self.output {
             Output::Demo => self.loaded = true,
             Output::Remote(_) if self.is_ext() => {
                 self.playing = false;
                 self.toast("Músicas de fora do Spotify só tocam neste computador. Troque em Configurações.");
             }
-            Output::Local if self.is_ext() => self.load_ext(&t, pos),
+            Output::Local if self.on_ext() => self.load_ext(&t, pos),
             Output::Local => match &self.local {
                 Some(l) if !l.is_dead() => {
                     if let Some(e) = &self.ext {
@@ -1266,7 +1291,7 @@ impl App {
         let pos = self.position();
         self.set_position(pos);
         self.playing = !self.playing;
-        let dead = matches!(self.output, Output::Local) && !self.is_ext() && self.local.as_ref().is_none_or(|l| l.is_dead());
+        let dead = matches!(self.output, Output::Local) && !self.on_ext() && self.local.as_ref().is_none_or(|l| l.is_dead());
         if self.playing && (!self.loaded || dead) {
             self.load_current(pos);
         } else {
@@ -1375,20 +1400,33 @@ impl App {
     }
 
     fn unavailable(&mut self) {
-        self.fails += 1;
-        if engine::take_key_refused() {
+        let refused = engine::take_key_refused();
+        let local = matches!(self.output, Output::Local) && !self.on_ext();
+        if local && self.cfg.substitute && let Some(t) = self.queue.current().cloned() {
+            if refused {
+                self.key_refused = true;
+                self.toast("O Spotify recusou o áudio desta conta. Vou tocar as mesmas músicas pelo YouTube.");
+            }
+            self.failed_uri = t.uri.clone();
+            self.load_current(self.pos_ms);
+        } else if refused {
             self.fails = 0;
             self.stop();
-            self.toast(
-                "O Spotify recusou a chave de áudio desta conta (acontece com contas novas). \
-                 Em Configurações, escolha outro aparelho para tocar.",
-            );
-        } else if self.fails >= MAX_FAILS {
-            self.fails = 0;
-            self.stop();
-            self.toast("Três músicas seguidas falharam, então parei. Confira a conexão e se a conta é Premium.");
+            self.toast("O Spotify recusou o áudio desta conta. Em Configurações, ligue “Usar o YouTube quando o Spotify recusar”.");
         } else {
-            self.toast("Esta música não está disponível; indo para a próxima.");
+            self.give_up("Esta música não está disponível.".into());
+        }
+    }
+
+    /// A faixa atual não abriu: segue para a próxima, até um limite.
+    fn give_up(&mut self, why: String) {
+        self.fails += 1;
+        if self.fails >= MAX_FAILS {
+            self.fails = 0;
+            self.stop();
+            self.toast(format!("Três músicas seguidas falharam, então parei. {why}"));
+        } else {
+            self.toast(why);
             let t = self.queue.next(false);
             self.play_from(t, false);
         }
@@ -1429,11 +1467,11 @@ impl App {
             return;
         }
         if let Some(t) = self.queue.upcoming(1).first()
-            && Source::of(&t.uri) != Source::Spotify
+            && self.opens_outside(t)
             && self.skip_reason(t).is_none()
             && !self.ext_cache.iter().any(|(u, _)| *u == t.uri)
         {
-            self.fetch_ext(t.uri.clone());
+            self.fetch_ext(t.clone());
         }
     }
 
@@ -1985,15 +2023,29 @@ mod tests {
         let mut r = Rig::new("extcache");
         r.app.queue.load(vec![outside("a"), outside("b"), outside("c")], Some(0));
         r.app.begin(0);
-        let bytes: Arc<[u8]> = Arc::from(&b"x"[..]);
+        let bytes = crate::stream::Audio::whole(b"x");
         for id in ["a", "b", "c"] {
-            r.app.handle(Cmd::ExtReady(0, format!("youtube:{id}"), Ok(bytes.clone())));
+            r.app.handle(Cmd::ExtReady(format!("youtube:{id}"), Ok(bytes.clone())));
         }
         let kept: Vec<_> = r.app.ext_cache.iter().map(|(u, _)| u.as_str()).collect();
         assert_eq!(kept, ["youtube:a", "youtube:b"]);
         // Um evento atrasado do player do Spotify não mexe na faixa externa.
         r.app.handle(Cmd::Engine(r.app.local_gen, engine::Event::Paused(5)));
         assert!(r.app.playing);
+    }
+
+    #[tokio::test]
+    async fn refused_songs_open_outside() {
+        let mut r = Rig::new("refused");
+        r.app.queue.load(vec![demo::track(0), demo::track(1)], Some(0));
+        assert!(!r.app.opens_outside(&demo::track(0)));
+        r.app.failed_uri = demo::track(0).uri.clone();
+        assert!(r.app.opens_outside(&demo::track(0)) && !r.app.opens_outside(&demo::track(1)));
+        r.app.key_refused = true;
+        assert!(r.app.opens_outside(&demo::track(1)));
+        r.app.cfg.substitute = false;
+        assert!(!r.app.opens_outside(&demo::track(0)));
+        assert!(r.app.opens_outside(&outside("a")));
     }
 
     #[tokio::test]

@@ -1,17 +1,26 @@
-//! YouTube e SoundCloud pelo yt-dlp, sem conta em nenhum dos dois.
+//! YouTube e SoundCloud, sem conta em nenhum dos dois.
 //!
-//! O yt-dlp busca e entrega o áudio; aqui ele é só decodificado e tocado. O áudio fica
-//! na memória enquanto toca e nunca vai para o disco.
+//! O caminho rápido é o módulo `web`; o yt-dlp fica de reserva e abre links de playlists.
+//! O áudio fica na memória enquanto toca e nunca vai para o disco.
 
-use crate::{engine::Event, model::*, tools::{self, Tools}};
+use crate::{
+    engine::Event,
+    model::*,
+    stream::{self, AudioRef, Reader, Writer},
+    tools::{self, Tools},
+    web,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
 use serde_json::Value;
 use std::{
-    io::Cursor,
     path::Path,
     process::Stdio,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
@@ -48,8 +57,6 @@ impl Source {
     }
 }
 
-/// Teto por faixa: cerca de uma hora em 160 kbps.
-const MAX_AUDIO: u64 = 80 << 20;
 /// Só formatos que o Symphonia decodifica (AAC e MP3).
 const FORMAT: &str = "ba[acodec^=mp4a]/ba[ext=m4a]/ba[acodec=mp3]/ba[ext=mp3]";
 /// Reconhece um link dos dois serviços. Qualquer outro endereço é recusado.
@@ -80,18 +87,26 @@ pub fn link(uri: &str) -> Option<String> {
 /// Aviso de espera para a pessoa.
 pub type Notify = dyn Fn(&str) + Send + Sync;
 
-async fn run(home: &Path, notify: &Notify, args: &[&str], target: &str, max: u64, secs: u64) -> Result<Vec<u8>> {
+/// Recebe a saída do yt-dlp aos pedaços.
+type Out<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<()> + Send);
+
+async fn run(home: &Path, notify: &Notify, args: &[&str], target: &str, secs: u64, sink: Out<'_>) -> Result<()> {
     let t = tools::ensure(home, notify).await?;
-    let first = run_once(home, &t, args, target, max, secs).await;
+    let mut any = false;
+    let mut count = |b: &[u8]| {
+        any = true;
+        sink(b)
+    };
+    let first = run_once(home, &t, args, target, secs, &mut count).await;
     // Quando um dos serviços muda, a saída costuma ser um yt-dlp mais novo.
-    if first.is_err() && tools::update(home, Duration::from_secs(6 * 3600)).await.unwrap_or(false) {
+    if first.is_err() && !any && tools::update(home, Duration::from_secs(6 * 3600)).await.unwrap_or(false) {
         let t = tools::ensure(home, notify).await?;
-        return run_once(home, &t, args, target, max, secs).await;
+        return run_once(home, &t, args, target, secs, sink).await;
     }
     first
 }
 
-async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, max: u64, secs: u64) -> Result<Vec<u8>> {
+async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, secs: u64, sink: Out<'_>) -> Result<()> {
     let mut cmd = tokio::process::Command::new(&t.ytdlp);
     if let Some(q) = &t.qjs {
         cmd.arg("--js-runtimes").arg(format!("quickjs:{}", q.display()));
@@ -108,23 +123,28 @@ async fn run_once(home: &Path, t: &Tools, args: &[&str], target: &str, max: u64,
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().context("o yt-dlp não abriu")?;
-    let out = child.stdout.take().context("stdout")?;
+    let mut out = child.stdout.take().context("stdout")?;
     let mut err = child.stderr.take().context("stderr")?;
     let work = async {
-        let (mut data, mut msg) = (vec![], String::new());
-        let mut out = out.take(max + 1);
-        let (a, b) = tokio::join!(out.read_to_end(&mut data), err.read_to_string(&mut msg));
-        a?;
-        b?;
-        if data.len() as u64 > max {
-            bail!("a faixa é longa demais para tocar aqui");
-        }
-        let ok = child.wait().await?.success();
-        if !ok || data.is_empty() {
+        let (mut msg, mut total) = (String::new(), 0);
+        let read = async {
+            let mut b = vec![0; 32 << 10];
+            loop {
+                let n = out.read(&mut b).await?;
+                if n == 0 {
+                    return anyhow::Ok(());
+                }
+                total += n;
+                sink(&b[..n])?;
+            }
+        };
+        let errors = async { Ok(err.read_to_string(&mut msg).await?) };
+        tokio::try_join!(read, errors)?;
+        if !child.wait().await?.success() || total == 0 {
             let line = msg.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("sem resposta");
             bail!("{}", explain(line.trim_start_matches("ERROR: ")));
         }
-        Ok(data)
+        Ok(())
     };
     tokio::time::timeout(Duration::from_secs(secs), work)
         .await
@@ -205,6 +225,12 @@ fn parse(v: &Value, source: Source, official_first: bool) -> Vec<TrackRef> {
     out.into_iter().map(|(_, t)| Arc::new(t)).collect()
 }
 
+/// Limpa o que veio da área de transferência: linhas e espaços viram um espaço só, e um
+/// hífen no começo da palavra sai, porque nas buscas ele significa "excluir".
+pub fn clean(q: &str) -> String {
+    q.split_whitespace().map(|w| w.trim_start_matches(['-', '–', '•'])).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Busca por texto, ou abre um link de música, álbum ou playlist.
 pub async fn search(home: &Path, notify: &Notify, source: Source, q: &str) -> Result<(String, Vec<TrackRef>)> {
     let is_link = q.contains("://");
@@ -212,36 +238,87 @@ pub async fn search(home: &Path, notify: &Notify, source: Source, q: &str) -> Re
         source_of_link(q).context("Cole um link do YouTube, YouTube Music ou SoundCloud.")?;
         q.to_string()
     } else {
-        match source {
-            Source::YouTube => format!("ytsearch30:{q}"),
-            Source::SoundCloud => format!("scsearch30:{q}"),
+        let fast = match source {
+            Source::YouTube => web::yt_search(q).await,
+            Source::SoundCloud => web::sc_search(q).await,
             Source::Spotify => bail!("fonte errada"),
+        };
+        match fast {
+            Ok(t) => return Ok((String::new(), t)),
+            Err(e) => log::warn!("busca rápida no {}: {e:#}", source.name()),
         }
+        format!("{}:{q}", if source == Source::YouTube { "ytsearch30" } else { "scsearch30" })
     };
-    let raw = run(home, notify, &["--flat-playlist", "--playlist-end", "500", "-J"], &target, 40 << 20, 60).await?;
+    list(home, notify, source, &target, is_link).await
+}
+
+async fn list(home: &Path, notify: &Notify, source: Source, target: &str, is_link: bool) -> Result<(String, Vec<TrackRef>)> {
+    let mut raw = vec![];
+    let mut keep = |b: &[u8]| {
+        raw.extend_from_slice(b);
+        if raw.len() > 40 << 20 {
+            bail!("a lista é grande demais");
+        }
+        Ok(())
+    };
+    run(home, notify, &["--flat-playlist", "--playlist-end", "500", "-J"], target, 60, &mut keep).await?;
     let v: Value = serde_json::from_slice(&raw).context("resposta do yt-dlp")?;
     let title = if is_link { v["title"].as_str().unwrap_or("Link").to_string() } else { String::new() };
     Ok((title, parse(&v, source, !is_link)))
 }
 
-pub async fn fetch(home: &Path, notify: &Notify, uri: &str) -> Result<Arc<[u8]>> {
-    let url = link(uri).context("endereço inválido")?;
-    let data = run(home, notify, &["--no-playlist", "-f", FORMAT, "-o", "-"], &url, MAX_AUDIO, 180).await?;
-    Ok(data.into())
+/// Abre o áudio de uma faixa e devolve assim que houver o bastante para tocar. Uma faixa
+/// do Spotify abre pela gravação correspondente no YouTube.
+pub async fn open(home: &Path, notify: Arc<Notify>, t: &TrackRef) -> Result<AudioRef> {
+    let uri = match Source::of(&t.uri) {
+        Source::Spotify => format!("youtube:{}", web::yt_match(t).await?),
+        _ => t.uri.clone(),
+    };
+    let url = link(&uri).context("endereço inválido")?;
+    let (audio, w) = stream::channel();
+    let home = home.to_path_buf();
+    tokio::spawn(async move {
+        let fast = match uri.split_once(':') {
+            Some(("youtube", id)) => web::yt_pour(id, &w).await,
+            _ => web::sc_pour(&url, &w).await,
+        };
+        let r = match fast {
+            Err(e) if !w.abandoned() => {
+                log::warn!("caminho rápido: {e:#}; usando o yt-dlp");
+                resume(&home, &*notify, &url, &w).await
+            }
+            r => r,
+        };
+        w.finish(r);
+    });
+    audio.wait_head().await?;
+    Ok(audio)
 }
 
-fn decode(data: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>> {
-    let len = data.len() as u64;
-    Decoder::builder()
-        .with_data(Cursor::new(data))
-        .with_byte_len(len)
-        .with_seekable(true)
-        .build()
-        .context("formato de áudio não reconhecido")
+/// Continua com o yt-dlp a partir do que já chegou, se for o mesmo arquivo.
+async fn resume(home: &Path, notify: &Notify, url: &str, w: &Writer) -> Result<()> {
+    let mut at = 0;
+    let mut sink = |b: &[u8]| {
+        let old = w.matches(at, b)?;
+        at += b.len();
+        if old < b.len() { w.push(&b[old..]) } else { Ok(()) }
+    };
+    run(home, notify, &["--no-playlist", "-f", FORMAT, "-o", "-"], url, 180, &mut sink).await
+}
+
+/// Só depois de baixar tudo dá para pular dentro da faixa: antes disso o decodificador
+/// procuraria o fim do arquivo e travaria esperando o download.
+fn decode(audio: &AudioRef, stop: &Arc<AtomicBool>) -> Result<(Decoder<Reader>, bool)> {
+    let whole = audio.is_done();
+    let mut b = Decoder::builder().with_data(audio.reader(stop.clone())).with_seekable(whole);
+    if whole {
+        b = b.with_byte_len(audio.len() as u64);
+    }
+    Ok((b.build().context("formato de áudio não reconhecido")?, whole))
 }
 
 enum Msg {
-    Load(u64, Arc<[u8]>, u32),
+    Load(u64, AudioRef, u32),
     Play,
     Pause,
     Stop,
@@ -265,8 +342,8 @@ impl Player {
     fn send(&self, m: Msg) {
         let _ = self.0.send(m);
     }
-    pub fn load(&self, id: u64, data: Arc<[u8]>, pos: u32) {
-        self.send(Msg::Load(id, data, pos));
+    pub fn load(&self, id: u64, audio: AudioRef, pos: u32) {
+        self.send(Msg::Load(id, audio, pos));
     }
     pub fn play(&self) {
         self.send(Msg::Play);
@@ -290,8 +367,56 @@ fn gain(v: f32) -> f32 {
     v.clamp(0.0, 1.0).powi(3)
 }
 
+struct Playing {
+    id: u64,
+    audio: AudioRef,
+    sink: Sink,
+    /// O arquivo já estava completo quando o decodificador abriu.
+    whole: bool,
+    /// Posição pedida que ainda depende do fim do download.
+    wanted: Option<u32>,
+    stop: Arc<AtomicBool>,
+    _out: OutputStream,
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        // Solta a leitura que estiver esperando bytes, senão a saída não fecha.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Playing {
+    fn open(id: u64, audio: AudioRef, pos: u32, volume: f32) -> Result<Playing> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (source, whole) = decode(&audio, &stop)?;
+        let mut out = OutputStreamBuilder::open_default_stream()?;
+        out.log_on_drop(false);
+        let sink = Sink::connect_new(out.mixer());
+        sink.set_volume(gain(volume));
+        let mut p = Playing { id, audio, sink, whole, wanted: None, stop, _out: out };
+        if pos > 0 && !whole {
+            p.sink.pause();
+        }
+        p.sink.append(source);
+        if pos > 0 {
+            p.seek(pos);
+        }
+        Ok(p)
+    }
+
+    fn seek(&mut self, ms: u32) {
+        if !self.whole {
+            self.wanted = Some(ms);
+        } else if let Err(e) = self.sink.try_seek(Duration::from_millis(ms as u64)) {
+            log::warn!("busca na faixa: {e}");
+        }
+    }
+}
+
 fn output_loop(rx: mpsc::Receiver<Msg>, mut volume: f32, on_event: impl Fn(Event)) {
-    let mut now: Option<(u64, Sink, OutputStream)> = None;
+    let mut now: Option<Playing> = None;
+    let mut ticks = 0u32;
     loop {
         // Parado, a thread dorme até a próxima ordem.
         let msg = if now.is_some() {
@@ -306,60 +431,59 @@ fn output_loop(rx: mpsc::Receiver<Msg>, mut volume: f32, on_event: impl Fn(Event
                 Err(_) => return,
             }
         };
-        match msg {
-            Some(Msg::Load(id, data, pos)) => {
-                now = None;
-                on_event(Event::RequestId(id));
-                let opened = decode(data).and_then(|d| {
-                    let mut stream = OutputStreamBuilder::open_default_stream()?;
-                    stream.log_on_drop(false);
-                    let sink = Sink::connect_new(stream.mixer());
-                    sink.set_volume(gain(volume));
-                    sink.append(d);
-                    if pos > 0 {
-                        sink.try_seek(Duration::from_millis(pos as u64)).map_err(|e| anyhow!("{e}"))?;
-                    }
-                    Ok((id, sink, stream))
-                });
-                match opened {
-                    Ok(o) => {
-                        now = Some(o);
-                        on_event(Event::Playing(pos));
-                    }
-                    Err(e) => {
-                        log::error!("fonte externa: {e:#}");
-                        on_event(Event::Unavailable(id));
-                    }
+        let open = |now: &mut Option<Playing>, id, audio, pos, volume| {
+            *now = None;
+            match Playing::open(id, audio, pos, volume) {
+                Ok(p) => {
+                    *now = Some(p);
+                    on_event(Event::Playing(pos));
                 }
+                Err(e) => {
+                    log::error!("fonte externa: {e:#}");
+                    on_event(Event::Unavailable(id));
+                }
+            }
+        };
+        match msg {
+            Some(Msg::Load(id, audio, pos)) => {
+                on_event(Event::RequestId(id));
+                open(&mut now, id, audio, pos, volume);
             }
             Some(Msg::Stop) => now = None,
             Some(Msg::Volume(v)) => {
                 volume = v;
-                if let Some((_, s, _)) = &now {
-                    s.set_volume(gain(v));
+                if let Some(p) = &now {
+                    p.sink.set_volume(gain(v));
                 }
             }
             Some(m) => {
-                if let Some((_, s, _)) = &now {
+                if let Some(p) = &mut now {
                     match m {
-                        Msg::Play => s.play(),
-                        Msg::Pause => s.pause(),
-                        Msg::Seek(ms) => {
-                            if let Err(e) = s.try_seek(Duration::from_millis(ms as u64)) {
-                                log::warn!("busca na faixa: {e}");
-                            }
-                        }
+                        Msg::Play => p.sink.play(),
+                        Msg::Pause => p.sink.pause(),
+                        Msg::Seek(ms) => p.seek(ms),
                         _ => {}
                     }
-                    let pos = s.get_pos().as_millis() as u32;
-                    on_event(if s.is_paused() { Event::Paused(pos) } else { Event::Playing(pos) });
+                    let pos = p.wanted.unwrap_or(p.sink.get_pos().as_millis() as u32);
+                    let paused = p.sink.is_paused() && p.wanted.is_none();
+                    on_event(if paused { Event::Paused(pos) } else { Event::Playing(pos) });
                 }
             }
             None => {
-                if now.as_ref().is_some_and(|(_, s, _)| s.empty())
-                    && let Some((id, ..)) = now.take()
-                {
-                    on_event(Event::Ended(id));
+                ticks += 1;
+                let Some(p) = &now else { continue };
+                if let Some(ms) = p.wanted {
+                    if p.audio.is_done() {
+                        let (id, audio) = (p.id, p.audio.clone());
+                        open(&mut now, id, audio, ms, volume);
+                    }
+                } else if p.sink.empty() {
+                    let e = if p.audio.failed() { Event::Unavailable(p.id) } else { Event::Ended(p.id) };
+                    now = None;
+                    on_event(e);
+                } else if !p.whole && !p.sink.is_paused() && ticks.is_multiple_of(10) {
+                    // O som pode ter esperado pela rede; a barra acompanha.
+                    on_event(Event::Playing(p.sink.get_pos().as_millis() as u32));
                 }
             }
         }
@@ -417,13 +541,35 @@ mod tests {
     #[test]
     fn decodes_and_seeks_the_real_containers() {
         for f in [&include_bytes!("../tests/fixtures/tone-frag.m4a")[..], &include_bytes!("../tests/fixtures/tone.mp3")[..]] {
-            let mut d = decode(f.into()).unwrap();
+            let (mut d, _) = decode(&stream::Audio::whole(f), &Default::default()).unwrap();
             assert!(d.by_ref().take(20_000).any(|s| s.abs() > 0.05));
             d.try_seek(Duration::from_millis(1500)).unwrap();
             let left = d.count() as f32;
             assert!(left > 10_000.0, "{left}");
         }
-        assert!(decode((&b"nada"[..]).into()).is_err());
+        assert!(decode(&stream::Audio::whole(b"nada"), &Default::default()).is_err());
+    }
+
+    /// Começa a decodificar com metade do arquivo e termina quando o resto chega.
+    #[test]
+    fn plays_while_downloading() {
+        for f in [&include_bytes!("../tests/fixtures/tone-frag.m4a")[..], &include_bytes!("../tests/fixtures/tone.mp3")[..]] {
+            let total = decode(&stream::Audio::whole(f), &Default::default()).unwrap().0.count();
+            let (a, w) = stream::channel();
+            w.push(&f[..f.len() / 2]).unwrap();
+            let (mut d, whole) = decode(&a, &Default::default()).unwrap();
+            assert!(!whole);
+            assert!(d.by_ref().take(5000).count() == 5000);
+            w.push(&f[f.len() / 2..]).unwrap();
+            w.finish(Ok(()));
+            assert_eq!(d.count() + 5000, total);
+        }
+    }
+
+    #[test]
+    fn cleans_pasted_text() {
+        assert_eq!(clean("  Grammys (feat. Future)\r\n\tDrake -Views \n- 2016 "), "Grammys (feat. Future) Drake Views 2016");
+        assert_eq!(clean("jay-z"), "jay-z");
     }
 
     /// Busca e baixa uma música de verdade em cada serviço.
@@ -434,9 +580,14 @@ mod tests {
         println!("{}: {} resultados em {:?}", source.name(), t.len(), t0.elapsed());
         let t0 = std::time::Instant::now();
         let song = t.iter().find(|t| (60_000..400_000).contains(&t.duration_ms)).unwrap();
-        let data = fetch(&home, &|_| {}, &song.uri).await.unwrap();
-        println!("{}: {} KB em {:?}", source.name(), data.len() / 1024, t0.elapsed());
-        assert!(decode(data).unwrap().take(200_000).any(|s| s.abs() > 0.01));
+        let audio = open(&home, Arc::new(|m: &str| println!("{m}")), song).await.unwrap();
+        println!("{}: pronta para tocar em {:?} ({} KB)", source.name(), t0.elapsed(), audio.len() / 1024);
+        assert!(decode(&audio, &Default::default()).unwrap().0.take(200_000).any(|s| s.abs() > 0.01));
+        while !audio.is_done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("{}: completa em {:?} ({} KB)", source.name(), t0.elapsed(), audio.len() / 1024);
+        assert!(!audio.failed());
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -452,6 +603,16 @@ mod tests {
         live(Source::YouTube, "jazz piano").await;
     }
 
+    /// Uma faixa do Spotify encontrada no YouTube.
+    #[tokio::test]
+    #[ignore = "usa a internet"]
+    async fn live_match() {
+        for (name, who, secs) in [("Grammys (feat. Future)", "Drake", 220), ("Envolver", "Anitta", 194), ("Garota de Ipanema", "Tom Jobim", 165)] {
+            let t = Track { name: name.into(), artists: vec![ArtistRef { name: who.into(), uri: String::new() }], duration_ms: secs * 1000, ..Default::default() };
+            println!("{name}: {:?}", web::yt_match(&t).await);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn runs_the_helper_safely() {
@@ -462,9 +623,9 @@ mod tests {
         // Devolve o último argumento como título e confere que ele vem depois de `--`.
         std::fs::write(&bin, "#!/bin/sh\nfor a; do p=$l; l=$a; done\n[ \"$p\" = -- ] || exit 9\ncase $l in *falha*) echo 'ERROR: bloqueado' >&2; exit 1;; esac\nprintf '{\"id\":\"AAAAAAAAAAA\",\"title\":\"%s\"}' \"$l\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (_, t) = search(&home, &|_| {}, Source::YouTube, "--exec x").await.unwrap();
+        let (_, t) = list(&home, &|_| {}, Source::YouTube, "ytsearch30:--exec x", false).await.unwrap();
         assert_eq!(t[0].name, "ytsearch30:--exec x");
-        let e = search(&home, &|_| {}, Source::YouTube, "falha").await.unwrap_err();
+        let e = list(&home, &|_| {}, Source::YouTube, "falha", false).await.unwrap_err();
         assert!(e.to_string().contains("bloqueado"));
         assert!(search(&home, &|_| {}, Source::YouTube, "https://evil.net/x").await.is_err());
         std::fs::remove_dir_all(home).unwrap();

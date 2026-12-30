@@ -12,9 +12,11 @@ mod model;
 mod net;
 mod plugins;
 mod queue;
+mod stream;
 mod theme;
 mod tools;
 mod ui;
+mod web;
 mod wnp;
 
 use slint::ComponentHandle;

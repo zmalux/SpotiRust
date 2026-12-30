@@ -21,6 +21,8 @@ pub struct Config {
     pub volume: f32,
     pub bitrate: u16,
     pub normalisation: bool,
+    /// Toca pelo YouTube o que o Spotify recusar.
+    pub substitute: bool,
     pub plugins: BTreeMap<String, bool>,
     pub bookmarks: Vec<Bookmark>,
     /// uri -> nome, para a tela da lixeira não precisar consultar a API.
@@ -36,6 +38,7 @@ impl Default for Config {
             volume: 0.6,
             bitrate: 320,
             normalisation: true,
+            substitute: true,
             plugins: BTreeMap::new(),
             bookmarks: vec![],
             trash: BTreeMap::new(),
