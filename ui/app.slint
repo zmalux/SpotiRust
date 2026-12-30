@@ -1,0 +1,826 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, IconButton, TextButton, Field, Toggle, Bar } from "widgets.slint";
+export { Theme }
+
+export struct RowData { title: string, artist: string, album: string, time: string, cover: image, explicit: bool, playing: bool }
+export struct CardData { uri: string, title: string, subtitle: string, cover: image }
+export struct NavData { id: string, title: string, writable: bool }
+export struct PluginData { id: string, name: string, desc: string, on: bool }
+export struct ThemeData { name: string, main: color, sidebar: color, text: color, button: color }
+export struct DeviceData { id: string, name: string, kind: string }
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    border-radius: 4px;
+    background: active || ta.has-hover ? Theme.sidebar-text.with-alpha(active ? 14% : 7%) : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; tint: Theme.sidebar-text; } }
+        Text {
+            text: root.text;
+            color: Theme.sidebar-text;
+            font-weight: root.active ? 600 : 400;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component CardTile inherits Rectangle {
+    in property <CardData> card;
+    callback clicked;
+    width: 164px;
+    height: 224px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.hover : Theme.card;
+    accessible-role: button;
+    accessible-label: card.title + ", " + card.subtitle;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        Rectangle {
+            height: 144px;
+            background: Theme.hover;
+            Image { width: 144px; height: 144px; source: root.card.cover; image-fit: cover; }
+        }
+        Rectangle { height: 4px; }
+        Text { text: root.card.title; color: Theme.text; font-weight: 600; overflow: elide; }
+        Text { text: root.card.subtitle; color: Theme.subtext; font-size: 12px; overflow: elide; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: 28px;
+    font-weight: 700;
+    overflow: elide;
+}
+
+component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+component Note inherits Text {
+    color: Theme.subtext;
+    wrap: word-wrap;
+}
+
+component LyricsView inherits Rectangle {
+    in property <[string]> lines;
+    in property <int> current: -1;
+    in property <bool> synced;
+    in property <string> status;
+    in property <length> size: 24px;
+    in property <length> line-height: size * 2;
+    clip: true;
+    if root.lines.length == 0: Note {
+        text: root.status;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 80%;
+        font-size: 16px;
+    }
+    if root.synced && root.lines.length > 0: Rectangle {
+        // A linha cantada fica no terço superior, com o resto passando por baixo.
+        y: root.height * 0.36 - max(root.current, 0) * root.line-height;
+        width: 100%;
+        height: root.lines.length * root.line-height;
+        animate y { duration: 260ms; easing: ease-out; }
+        for line[i] in root.lines: Text {
+            // Só monta o que está perto da área visível.
+            visible: abs(i - max(root.current, 0)) < 14;
+            y: i * root.line-height;
+            x: 24px;
+            width: parent.width - 48px;
+            height: root.line-height;
+            vertical-alignment: center;
+            text: line;
+            overflow: elide;
+            font-size: root.size;
+            font-weight: 700;
+            color: i == root.current ? Theme.button : i < root.current ? Theme.disabled : Theme.subtext;
+        }
+    }
+    if !root.synced && root.lines.length > 0: ScrollView {
+        VerticalLayout {
+            padding: 24px;
+            alignment: start;
+            for line in root.lines: Text {
+                text: line == "" ? " " : line;
+                font-size: root.size * 0.8;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component LyricsPopup inherits Window {
+    title: "Letra · SpotiRust";
+    always-on-top: true;
+    preferred-width: 420px;
+    preferred-height: 260px;
+    min-width: 260px;
+    min-height: 120px;
+    background: Theme.main;
+    in property <[string]> lines;
+    in property <int> current;
+    in property <bool> synced;
+    in property <string> status;
+    LyricsView {
+        lines: root.lines;
+        current: root.current;
+        synced: root.synced;
+        status: root.status;
+        size: 18px;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: now-title == "" ? "SpotiRust" : now-title + " · " + now-artist;
+    icon: @image-url("../assets/icons/logo.svg");
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 820px;
+    min-height: 520px;
+    background: Theme.main;
+    default-font-size: 14px;
+
+    // Página
+    in property <string> view: "login";
+    in property <string> nav;
+    in property <string> page-title;
+    in property <string> page-subtitle;
+    in property <image> page-cover;
+    in property <bool> has-page-cover;
+    in property <bool> page-grid;
+    in property <bool> page-removable;
+    in property <bool> loading;
+    in property <string> empty-text;
+    in property <[RowData]> rows;
+    in property <[CardData]> cards;
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <[NavData]> playlists;
+    in property <string> account;
+
+    // Player
+    in property <string> now-title;
+    in property <string> now-artist;
+    in property <string> now-album;
+    in property <image> now-cover;
+    in property <bool> has-track;
+    in property <bool> playing;
+    in property <float> progress;
+    in property <string> time-now;
+    in property <string> time-total;
+    in property <bool> shuffle;
+    in property <int> repeat; // 0 desligado, 1 uma, 2 todas
+    in property <float> volume;
+    in property <bool> liked;
+    in property <float> loop-a: -1;
+    in property <float> loop-b: -1;
+
+    in property <[string]> lyric-lines;
+    in property <int> lyric-current: -1;
+    in property <bool> lyric-synced;
+    in property <string> lyric-status;
+
+    in property <[PluginData]> plugins;
+    in property <[ThemeData]> themes;
+    in property <string> theme-name;
+    in property <int> bitrate: 320;
+    in property <bool> normalisation;
+    in property <[DeviceData]> devices;
+    in property <string> device;
+    in property <string> version;
+
+    in property <bool> login-busy;
+    in property <string> login-error;
+    in-out property <string> client-id;
+    in property <string> toast;
+    in-out property <bool> full;
+
+    in property <bool> on-loopy: true;
+    in property <bool> on-bookmark: true;
+    in property <bool> on-lyrics: true;
+    in property <bool> on-releases: true;
+    in property <bool> on-trash: true;
+
+    callback action(string);
+    callback go(string);
+    callback search(string);
+    callback play-row(int);
+    callback row-action(int, string);
+    callback add-to-playlist(int, string);
+    callback open-card(string);
+    callback seek(float);
+    callback set-volume(float);
+    callback set-plugin(string, bool);
+    callback set-theme(string);
+    callback set-bitrate(int);
+    callback set-normalisation(bool);
+    callback set-device(string);
+    callback login(string);
+    callback cancel-login;
+    callback open-dashboard;
+    callback key(string, bool, bool) -> bool;
+
+    property <length> list-row: 52px;
+    public function focus-search() { search-field.take-focus(); }
+    public function scroll(rows: int) {
+        list.content-y = clamp(list.content-y - rows * list-row, min(0px, list.visible-height - list.content-height), 0px);
+    }
+    public function scroll-end(top: bool) {
+        list.content-y = top ? 0px : min(0px, list.visible-height - list.content-height);
+    }
+    public function reset-view() { list.content-y = 0px; strip.content-x = 0px; grid.content-y = 0px; keys.focus(); }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            root.key(self.name-of(e.text), e.modifiers.control, e.modifiers.shift) ? accept : reject
+        }
+        pure function name-of(t: string) -> string {
+            t == Key.LeftArrow ? "left" : t == Key.RightArrow ? "right" : t == Key.UpArrow ? "up" : t == Key.DownArrow ? "down" :
+            t == Key.Escape ? "esc" : t == Key.Tab ? "tab" : t == Key.Backtab ? "tab" : t == Key.F11 ? "f11" : t
+        }
+
+        Rectangle {
+            visible: root.view == "login";
+            VerticalLayout {
+                alignment: center;
+                padding: 40px;
+                HorizontalLayout {
+                    alignment: center;
+                    VerticalLayout {
+                        width: 520px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 14px;
+                            Image { source: @image-url("../assets/icons/logo.svg"); width: 44px; height: 44px; }
+                            PageTitle { text: "SpotiRust"; vertical-alignment: center; }
+                        }
+                        Note { text: "Para usar sua biblioteca, o Spotify pede um app de desenvolvedor no seu nome. É grátis, exige Premium e só precisa ser feito uma vez."; }
+                        Rectangle { height: 4px; }
+                        Text { color: Theme.text; wrap: word-wrap; text: "1. Abra o painel do Spotify e crie um app com a opção Web API."; }
+                        Text { color: Theme.text; wrap: word-wrap; text: "2. Em Redirect URI, cole este endereço:"; }
+                        Rectangle {
+                            height: 38px;
+                            background: Theme.card;
+                            border-radius: 4px;
+                            uri := TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: 100%;
+                                read-only: true;
+                                single-line: true;
+                                vertical-alignment: center;
+                                color: Theme.button;
+                                text: "http://127.0.0.1:8898/login";
+                                accessible-label: "Redirect URI";
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 10px;
+                            TextButton { text: "Copiar endereço"; clicked => { uri.select-all(); uri.copy(); } }
+                            TextButton { text: "Abrir o painel do Spotify"; clicked => { root.open-dashboard(); } }
+                        }
+                        Text { color: Theme.text; wrap: word-wrap; text: "3. Copie o Client ID do app e cole aqui:"; }
+                        Field {
+                            placeholder: "Client ID";
+                            text <=> root.client-id;
+                            accepted(t) => { if (!root.login-busy) { root.login(t); } }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 10px;
+                            TextButton {
+                                primary: true;
+                                enabled: !root.login-busy;
+                                text: root.login-busy ? "Aguardando o navegador…" : "Entrar com o Spotify";
+                                clicked => { root.login(root.client-id); }
+                            }
+                            if root.login-busy: TextButton { text: "Cancelar"; clicked => { root.cancel-login(); } }
+                        }
+                        if root.login-error != "": Text { text: root.login-error; color: #ff7a6b; wrap: word-wrap; }
+                        Note { font-size: 12px; text: "O navegador abre duas vezes: uma para a biblioteca e outra para o player. Sua senha nunca passa pelo SpotiRust."; }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            visible: root.view != "login";
+            HorizontalLayout {
+                // Barra lateral
+                Rectangle {
+                    width: 224px;
+                    background: Theme.sidebar;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 2px;
+                        NavItem { icon: @image-url("../assets/icons/home.svg"); text: "Início"; active: root.nav == "home"; clicked => { root.go("home"); } }
+                        NavItem { icon: @image-url("../assets/icons/search.svg"); text: "Buscar"; active: root.nav == "search"; clicked => { root.go("search"); root.action("focus-search"); } }
+                        NavItem { icon: @image-url("../assets/icons/heart.svg"); text: "Músicas curtidas"; active: root.nav == "liked"; clicked => { root.go("liked"); } }
+                        NavItem { icon: @image-url("../assets/icons/queue.svg"); text: "Fila"; active: root.nav == "queue"; clicked => { root.go("queue"); } }
+                        if root.on-lyrics: NavItem { icon: @image-url("../assets/icons/lyrics.svg"); text: "Letra"; active: root.nav == "lyrics"; clicked => { root.go("lyrics"); } }
+                        if root.on-releases: NavItem { icon: @image-url("../assets/icons/releases.svg"); text: "Lançamentos"; active: root.nav == "releases"; clicked => { root.go("releases"); } }
+                        if root.on-bookmark: NavItem { icon: @image-url("../assets/icons/bookmark.svg"); text: "Pontos salvos"; active: root.nav == "bookmarks"; clicked => { root.go("bookmarks"); } }
+                        if root.on-trash: NavItem { icon: @image-url("../assets/icons/trash.svg"); text: "Lixeira"; active: root.nav == "trash"; clicked => { root.go("trash"); } }
+                        Rectangle { height: 10px; }
+                        Rectangle { height: 1px; background: Theme.sidebar-text.with-alpha(12%); }
+                        Rectangle { height: 8px; }
+                        ListView {
+                            vertical-stretch: 1;
+                            for p in root.playlists: NavItem {
+                                icon: @image-url("../assets/icons/playlist.svg");
+                                text: p.title;
+                                active: root.nav == "playlist:" + p.id;
+                                clicked => { root.go("playlist:" + p.id); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.sidebar-text.with-alpha(12%); }
+                        Rectangle { height: 6px; }
+                        NavItem { icon: @image-url("../assets/icons/plugins.svg"); text: "Plugins"; active: root.nav == "plugins"; clicked => { root.go("plugins"); } }
+                        NavItem { icon: @image-url("../assets/icons/theme.svg"); text: "Temas"; active: root.nav == "themes"; clicked => { root.go("themes"); } }
+                        NavItem { icon: @image-url("../assets/icons/settings.svg"); text: "Configurações"; active: root.nav == "settings"; clicked => { root.go("settings"); } }
+                    }
+                }
+
+                // Conteúdo
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        height: 58px;
+                        padding: 10px;
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        spacing: 6px;
+                        IconButton { icon: @image-url("../assets/icons/back.svg"); label: "Voltar"; enabled: root.can-back; clicked => { root.action("back"); } }
+                        IconButton { icon: @image-url("../assets/icons/forward.svg"); label: "Avançar"; enabled: root.can-forward; clicked => { root.action("forward"); } }
+                        search-field := Field {
+                            placeholder: "Buscar músicas, artistas, álbuns e playlists";
+                            horizontal-stretch: 1;
+                            max-width: 460px;
+                            accepted(t) => { root.search(t); keys.focus(); }
+                            cancelled => { keys.focus(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: root.account; color: Theme.subtext; vertical-alignment: center; overflow: elide; max-width: 220px; }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        // Listas e cartões
+                        VerticalLayout {
+                            visible: root.view == "browse";
+                            padding-left: 24px;
+                            padding-right: 12px;
+                            spacing: 14px;
+                            HorizontalLayout {
+                                spacing: 18px;
+                                vertical-stretch: 0;
+                                if root.has-page-cover: Rectangle {
+                                    width: 132px;
+                                    height: 132px;
+                                    background: Theme.card;
+                                    Image { width: 100%; height: 100%; source: root.page-cover; image-fit: cover; }
+                                }
+                                VerticalLayout {
+                                    alignment: end;
+                                    spacing: 6px;
+                                    horizontal-stretch: 1;
+                                    PageTitle { text: root.page-title; }
+                                    Text { text: root.page-subtitle; color: Theme.subtext; overflow: elide; }
+                                    if root.rows.length > 0 && !root.page-removable && root.nav != "queue": HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 10px;
+                                        padding-top: 6px;
+                                        TextButton { primary: true; text: "Tocar"; clicked => { root.action("play-all"); } }
+                                        TextButton { text: "Aleatório"; clicked => { root.action("shuffle-all"); } }
+                                    }
+                                }
+                            }
+                            strip := Flickable {
+                                visible: !root.page-grid && root.cards.length > 0;
+                                height: self.visible ? 224px : 0px;
+                                content-width: root.cards.length * 176px;
+                                interactive: true;
+                                for c[i] in root.page-grid ? [] : root.cards: CardTile {
+                                    x: i * 176px;
+                                    y: 0;
+                                    card: c;
+                                    clicked => { root.open-card(c.uri); }
+                                }
+                            }
+                            Rectangle {
+                                vertical-stretch: 1;
+                                grid := Flickable {
+                                    property <int> columns: max(1, floor(self.width / 176px));
+                                    visible: root.page-grid;
+                                    content-height: ceil(root.cards.length / self.columns) * 236px + 12px;
+                                    for c[i] in root.page-grid ? root.cards : []: CardTile {
+                                        x: mod(i, grid.columns) * 176px;
+                                        y: floor(i / grid.columns) * 236px;
+                                        card: c;
+                                        clicked => { root.open-card(c.uri); }
+                                    }
+                                }
+                                list := ListView {
+                                    visible: !root.page-grid;
+                                    for r[i] in root.rows: ContextMenuArea {
+                                        height: root.list-row;
+                                        Menu {
+                                            MenuItem { title: "Tocar"; activated => { root.play-row(i); } }
+                                            if !root.page-removable: MenuItem { title: "Tocar a seguir"; activated => { root.row-action(i, "next"); } }
+                                            if !root.page-removable: MenuItem { title: "Adicionar à fila"; activated => { root.row-action(i, "queue"); } }
+                                            if !root.page-removable: MenuItem { title: "Curtir"; activated => { root.row-action(i, "like"); } }
+                                            if !root.page-removable: Menu {
+                                                title: "Adicionar à playlist";
+                                                for p in root.playlists: MenuItem {
+                                                    title: p.title;
+                                                    enabled: p.writable;
+                                                    activated => { root.add-to-playlist(i, p.id); }
+                                                }
+                                            }
+                                            if !root.page-removable: MenuItem { title: "Ir para o álbum"; activated => { root.row-action(i, "album"); } }
+                                            if !root.page-removable: MenuItem { title: "Ir para o artista"; activated => { root.row-action(i, "artist"); } }
+                                            if !root.page-removable: MenuItem { title: "Rádio da música"; activated => { root.row-action(i, "radio"); } }
+                                            if !root.page-removable && root.on-trash: MenuItem { title: "Nunca mais tocar esta música"; activated => { root.row-action(i, "trash-song"); } }
+                                            if !root.page-removable && root.on-trash: MenuItem { title: "Nunca mais tocar este artista"; activated => { root.row-action(i, "trash-artist"); } }
+                                            if root.page-removable: MenuItem { title: "Remover"; activated => { root.row-action(i, "remove"); } }
+                                        }
+                                        Rectangle {
+                                            width: 100%;
+                                            height: 100%;
+                                            border-radius: 4px;
+                                            background: row-ta.has-hover ? Theme.hover : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: r.title + ", " + r.artist;
+                                            accessible-action-default => { root.play-row(i); }
+                                            row-ta := TouchArea { double-clicked => { root.play-row(i); } }
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 16px;
+                                                spacing: 12px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 40px;
+                                                        height: 40px;
+                                                        background: Theme.card;
+                                                        Image { width: 40px; height: 40px; source: r.cover; image-fit: cover; }
+                                                        if row-ta.has-hover || play-ta.has-hover: Rectangle {
+                                                            background: Theme.main.with-alpha(70%);
+                                                            Icon { source: @image-url("../assets/icons/play.svg"); }
+                                                        }
+                                                        play-ta := TouchArea { mouse-cursor: pointer; clicked => { root.play-row(i); } }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 3;
+                                                    preferred-width: 0;
+                                                    spacing: 2px;
+                                                    Text { text: r.title; overflow: elide; color: r.playing ? Theme.button : Theme.text; font-weight: r.playing ? 600 : 400; }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        if r.explicit: Rectangle {
+                                                            width: 15px;
+                                                            border-radius: 2px;
+                                                            background: Theme.disabled;
+                                                            Text { text: "E"; font-size: 10px; color: Theme.text; }
+                                                        }
+                                                        Text { text: r.artist; font-size: 12px; color: Theme.subtext; overflow: elide; horizontal-stretch: 1; }
+                                                    }
+                                                }
+                                                Text { text: r.album; preferred-width: 0; horizontal-stretch: 2; color: Theme.subtext; overflow: elide; vertical-alignment: center; }
+                                                Text { text: r.time; width: 56px; color: Theme.subtext; horizontal-alignment: right; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.loading || (root.rows.length == 0 && root.cards.length == 0): Note {
+                                    y: 40px;
+                                    width: min(parent.width - 40px, 520px);
+                                    horizontal-alignment: center;
+                                    text: root.loading ? "Carregando…" : root.empty-text;
+                                }
+                            }
+                        }
+
+                        if root.view == "lyrics": LyricsView {
+                            lines: root.lyric-lines;
+                            current: root.lyric-current;
+                            synced: root.lyric-synced;
+                            status: root.lyric-status;
+                        }
+                        if root.view == "lyrics" && root.lyric-lines.length > 0: Note {
+                            x: parent.width - self.width - 16px;
+                            y: parent.height - self.height - 10px;
+                            width: self.preferred-width;
+                            font-size: 12px;
+                            text: root.lyric-status;
+                        }
+
+                        if root.view == "plugins": ScrollView {
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 24px;
+                                padding-top: 0;
+                                spacing: 14px;
+                                PageTitle { text: "Plugins"; }
+                                Note { text: "Extensões e apps do Spicetify reescritos em Rust. Os arquivos .js do Marketplace não rodam aqui."; }
+                                for p in root.plugins: Rectangle {
+                                    background: Theme.card;
+                                    border-radius: 4px;
+                                    HorizontalLayout {
+                                        padding: 14px;
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            Text { text: p.name; color: Theme.text; font-weight: 600; }
+                                            Note { text: p.desc; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle { label: p.name; checked: p.on; toggled(on) => { root.set-plugin(p.id, on); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.view == "themes": VerticalLayout {
+                            padding-left: 24px;
+                            padding-right: 12px;
+                            spacing: 12px;
+                            PageTitle { text: "Temas"; }
+                            Note { text: "Cores dos temas do Spicetify. Para usar outro, coloque o color.ini dele na pasta “themes” das configurações e reabra o app."; }
+                            theme-list := ListView {
+                                vertical-stretch: 1;
+                                for t in root.themes: Rectangle {
+                                    height: 46px;
+                                    border-radius: 4px;
+                                    background: th.has-hover ? Theme.hover : transparent;
+                                    accessible-role: button;
+                                    accessible-label: t.name;
+                                    accessible-action-default => { root.set-theme(t.name); }
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 12px;
+                                        Rectangle {
+                                            width: 92px;
+                                            border-width: 1px;
+                                            border-color: Theme.disabled;
+                                            background: t.main;
+                                            HorizontalLayout {
+                                                padding: 1px;
+                                                spacing: 8px;
+                                                Rectangle { width: 24px; background: t.sidebar; }
+                                                Text { text: "Aa"; color: t.text; vertical-alignment: center; }
+                                                VerticalLayout { alignment: center; Rectangle { width: 14px; height: 14px; border-radius: 7px; background: t.button; } }
+                                            }
+                                        }
+                                        Text { text: t.name; color: t.name == root.theme-name ? Theme.button : Theme.text; font-weight: t.name == root.theme-name ? 600 : 400; vertical-alignment: center; horizontal-stretch: 1; }
+                                    }
+                                    th := TouchArea { mouse-cursor: pointer; clicked => { root.set-theme(t.name); } }
+                                }
+                            }
+                        }
+
+                        if root.view == "settings": ScrollView {
+                            VerticalLayout {
+                                alignment: start;
+                                padding: 24px;
+                                padding-top: 0;
+                                spacing: 12px;
+                                PageTitle { text: "Configurações"; }
+                                SectionTitle { text: "Onde tocar"; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    TextButton { text: "Este computador"; primary: root.device == ""; clicked => { root.set-device(""); } }
+                                    TextButton { text: "Atualizar lista"; clicked => { root.action("devices"); } }
+                                }
+                                for d in root.devices: HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    TextButton { text: d.name + " (" + d.kind + ")"; primary: root.device == d.id; clicked => { root.set-device(d.id); } }
+                                }
+                                Note { text: "Outros aparelhos aparecem quando o Spotify está aberto neles."; }
+                                Rectangle { height: 6px; }
+                                SectionTitle { text: "Qualidade do áudio"; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 10px;
+                                    for b in [96, 160, 320]: TextButton { text: b + " kbps"; primary: root.bitrate == b; clicked => { root.set-bitrate(b); } }
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; Toggle { label: "Igualar o volume entre músicas"; checked: root.normalisation; toggled(on) => { root.set-normalisation(on); } } }
+                                    Text { text: "Igualar o volume entre músicas"; color: Theme.text; vertical-alignment: center; }
+                                }
+                                Rectangle { height: 6px; }
+                                SectionTitle { text: "Atalhos"; }
+                                Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   /: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }
+                                Rectangle { height: 6px; }
+                                SectionTitle { text: "Conta"; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    TextButton { text: "Sair da conta"; clicked => { root.action("logout"); } }
+                                }
+                                Note { text: "SpotiRust " + root.version + ". Projeto independente, sem vínculo com o Spotify. Músicas, capas e dados fornecidos pelo Spotify. Interface feita com Slint."; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Player
+            Rectangle {
+                height: 84px;
+                background: Theme.player;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 16px;
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 200px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 56px;
+                                height: 56px;
+                                background: Theme.card;
+                                Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
+                                TouchArea { mouse-cursor: pointer; enabled: root.has-track; clicked => { root.action("now-album"); } }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text { text: root.now-title; color: Theme.text; font-weight: 600; overflow: elide; }
+                            Text {
+                                text: root.now-artist;
+                                color: artist-ta.has-hover ? Theme.text : Theme.subtext;
+                                font-size: 12px;
+                                overflow: elide;
+                                artist-ta := TouchArea { mouse-cursor: pointer; enabled: root.has-track; clicked => { root.action("now-artist"); } }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                icon: root.liked ? @image-url("../assets/icons/heart-full.svg") : @image-url("../assets/icons/heart.svg");
+                                label: root.liked ? "Remover das curtidas" : "Curtir";
+                                enabled: root.has-track;
+                                active: root.liked;
+                                clicked => { root.action("like"); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 2;
+                        preferred-width: 0;
+                        alignment: center;
+                        spacing: 2px;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            IconButton { icon: @image-url("../assets/icons/shuffle.svg"); label: "Aleatório"; active: root.shuffle; clicked => { root.action("shuffle"); } }
+                            IconButton { icon: @image-url("../assets/icons/prev.svg"); label: "Anterior"; clicked => { root.action("prev"); } }
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                border-radius: 18px;
+                                background: Theme.button;
+                                accessible-role: button;
+                                accessible-label: root.playing ? "Pausar" : "Tocar";
+                                accessible-action-default => { root.action("toggle"); }
+                                Icon { source: root.playing ? @image-url("../assets/icons/pause.svg") : @image-url("../assets/icons/play.svg"); tint: Theme.on-button; }
+                                TouchArea { mouse-cursor: pointer; clicked => { root.action("toggle"); } }
+                            }
+                            IconButton { icon: @image-url("../assets/icons/next.svg"); label: "Próxima"; clicked => { root.action("next"); } }
+                            Rectangle {
+                                width: 34px;
+                                height: 34px;
+                                IconButton { icon: @image-url("../assets/icons/repeat.svg"); label: root.repeat == 1 ? "Repetindo uma" : root.repeat == 2 ? "Repetindo todas" : "Repetir"; active: root.repeat != 0; clicked => { root.action("repeat"); } }
+                                if root.repeat == 1: Text { x: 23px; y: 2px; text: "1"; font-size: 10px; font-weight: 700; color: Theme.button; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: root.time-now; width: 48px; font-size: 12px; color: Theme.subtext; horizontal-alignment: right; vertical-alignment: center; }
+                            Bar { horizontal-stretch: 1; label: "Posição"; value: root.progress; mark-a: root.loop-a; mark-b: root.loop-b; moved-to(v) => { root.seek(v); } }
+                            Text { text: root.time-total; width: 48px; font-size: 12px; color: Theme.subtext; vertical-alignment: center; }
+                        }
+                    }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0;
+                        min-width: 230px;
+                        alignment: end;
+                        spacing: 2px;
+                        if root.on-loopy: VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                icon: @image-url("../assets/icons/loop.svg");
+                                label: "Repetir trecho: marca o início, depois o fim, depois limpa";
+                                active: root.loop-a >= 0 || root.loop-b >= 0;
+                                enabled: root.has-track;
+                                clicked => { root.action(root.loop-b >= 0 ? "loop-clear" : root.loop-a >= 0 ? "loop-b" : "loop-a"); }
+                            }
+                        }
+                        if root.on-bookmark: VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/bookmark.svg"); label: "Salvar este ponto"; enabled: root.has-track; clicked => { root.action("bookmark"); } } }
+                        VerticalLayout { alignment: center; IconButton { icon: @image-url("../assets/icons/expand.svg"); label: "Tela cheia"; enabled: root.has-track; clicked => { root.action("full"); } } }
+                        VerticalLayout { alignment: center; Icon { source: @image-url("../assets/icons/volume.svg"); tint: Theme.subtext; } }
+                        VerticalLayout { alignment: center; padding-left: 8px; Bar { width: 92px; live: true; label: "Volume"; value: root.volume; moved-to(v) => { root.set-volume(v); } } }
+                    }
+                }
+            }
+        }
+
+        // Full App Display
+        if root.full: Rectangle {
+            background: Theme.main;
+            TouchArea { double-clicked => { root.action("full"); } }
+            HorizontalLayout {
+                padding: 56px;
+                spacing: 56px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 18px;
+                    width: min(root.height - 260px, root.width * 0.42);
+                    Rectangle {
+                        height: parent.width;
+                        background: Theme.card;
+                        Image { width: 100%; height: 100%; source: root.now-cover; image-fit: cover; }
+                    }
+                    Text { text: root.now-title; font-size: 30px; font-weight: 700; color: Theme.text; overflow: elide; }
+                    Text { text: root.now-artist + " · " + root.now-album; font-size: 16px; color: Theme.subtext; overflow: elide; }
+                    Bar { label: "Posição"; value: root.progress; moved-to(v) => { root.seek(v); } }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 16px;
+                        IconButton { icon: @image-url("../assets/icons/prev.svg"); label: "Anterior"; icon-size: 24px; clicked => { root.action("prev"); } }
+                        IconButton { icon: root.playing ? @image-url("../assets/icons/pause.svg") : @image-url("../assets/icons/play.svg"); label: root.playing ? "Pausar" : "Tocar"; icon-size: 28px; active: true; clicked => { root.action("toggle"); } }
+                        IconButton { icon: @image-url("../assets/icons/next.svg"); label: "Próxima"; icon-size: 24px; clicked => { root.action("next"); } }
+                        IconButton { icon: @image-url("../assets/icons/expand.svg"); label: "Sair da tela cheia"; clicked => { root.action("full"); } }
+                    }
+                }
+                LyricsView {
+                    horizontal-stretch: 1;
+                    lines: root.lyric-lines;
+                    current: root.lyric-current;
+                    synced: root.lyric-synced;
+                    status: root.lyric-status;
+                    size: 28px;
+                }
+            }
+        }
+
+        if root.toast != "": Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 100px;
+            width: min(toast-text.preferred-width + 36px, 640px);
+            height: toast-text.preferred-height + 22px;
+            border-radius: 4px;
+            background: Theme.text;
+            toast-text := Text {
+                width: parent.width - 36px;
+                text: root.toast;
+                color: Theme.main;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                accessible-role: text;
+            }
+        }
+    }
+}

@@ -1,0 +1,199 @@
+import { Theme } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 18px;
+    height: 18px;
+    colorize: tint;
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    in property <length> icon-size: 18px;
+    in property <color> tint: Theme.text;
+    callback clicked;
+    width: 34px;
+    height: 34px;
+    border-radius: 4px;
+    background: ta.has-hover && enabled ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { root.clicked(); }
+    Icon {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        tint: !root.enabled ? Theme.disabled : root.active ? Theme.button : root.tint;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 36px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    background: primary ? (enabled ? Theme.button : Theme.disabled) : ta.has-hover ? Theme.hover : Theme.card;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.on-button : Theme.text;
+            font-weight: root.primary ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    callback accepted(string);
+    callback cancelled;
+    public function take-focus() { input.focus(); input.select-all(); }
+    height: 38px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.button : Theme.hover;
+    background: Theme.card;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Rectangle {
+            clip: true;
+            if input.text == "": Text {
+                x: 0;
+                text: root.placeholder;
+                color: Theme.subtext;
+                vertical-alignment: center;
+                height: 100%;
+            }
+            input := TextInput {
+                height: 100%;
+                width: 100%;
+                single-line: true;
+                color: Theme.text;
+                selection-background-color: Theme.button;
+                selection-foreground-color: Theme.on-button;
+                vertical-alignment: center;
+                accessible-role: text-input;
+                accessible-label: root.placeholder;
+                accepted => { root.accepted(self.text); }
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { root.cancelled(); return accept; }
+                    reject
+                }
+            }
+        }
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    in property <string> label;
+    callback toggled(bool);
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.button : Theme.disabled;
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+    Rectangle {
+        x: root.checked ? 21px : 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? Theme.on-button : Theme.text;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> value;
+    in property <string> label;
+    // Volume acompanha o arrasto; o progresso só busca quando a pessoa solta.
+    in property <bool> live;
+    in property <float> mark-a: -1;
+    in property <float> mark-b: -1;
+    callback moved-to(float);
+    property <float> drag: 0;
+    property <float> shown: ta.pressed ? drag : value;
+    height: 18px;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-value: round(shown * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-action-increment => { root.moved-to(min(1, root.value + 0.05)); }
+    accessible-action-decrement => { root.moved-to(max(0, root.value - 0.05)); }
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.disabled;
+    }
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.shown, 0, 1);
+        height: 4px;
+        border-radius: 2px;
+        background: ta.has-hover || ta.pressed ? Theme.button : Theme.text;
+    }
+    if root.mark-a >= 0 || root.mark-b >= 0: Rectangle {
+        x: parent.width * max(root.mark-a, 0);
+        width: root.mark-b >= 0 ? parent.width * (root.mark-b - max(root.mark-a, 0)) : 2px;
+        height: 10px;
+        background: Theme.button.with-alpha(50%);
+    }
+    if ta.has-hover || ta.pressed: Rectangle {
+        x: root.width * clamp(root.shown, 0, 1) - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.text;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        function at() -> float { clamp(self.mouse-x / self.width, 0, 1) }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.drag = self.at();
+                if (root.live) { root.moved-to(root.drag); }
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                root.moved-to(root.drag);
+            }
+        }
+        moved => {
+            root.drag = self.at();
+            if (root.live) { root.moved-to(root.drag); }
+        }
+    }
+}

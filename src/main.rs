@@ -1,0 +1,44 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod app;
+mod config;
+mod demo;
+mod engine;
+mod images;
+mod lyrics;
+mod model;
+mod plugins;
+mod queue;
+mod theme;
+mod ui;
+mod wnp;
+
+use slint::ComponentHandle;
+use std::time::Duration;
+
+fn main() -> anyhow::Result<()> {
+    engine::init_logging();
+    let demo = std::env::args().any(|a| a == "--demo");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("spotirust")
+        .enable_all()
+        .build()?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let win = ui::build(tx.clone(), rt.handle().clone())?;
+    let app = app::App::new(config::home(), demo, tx.clone(), ui::sender());
+    rt.spawn(app.run(rx));
+    let _ = tx.send(app::Cmd::Start);
+
+    win.show()?;
+    // Só termina com quit_event_loop, para fechar a janela da letra não encerrar o app.
+    slint::run_event_loop_until_quit()?;
+
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let _ = tx.send(app::Cmd::Quit(done));
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), wait).await });
+    ui::teardown();
+    rt.shutdown_timeout(Duration::from_secs(1));
+    Ok(())
+}
