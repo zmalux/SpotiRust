@@ -250,6 +250,11 @@ fn is_clip(t: &Track, g: &Track) -> bool {
     if has(&["lyric", "lyrics", "letra", "letras", "legendado", "tradução", "audio", "áudio", "visualizer", "visualiser", "visualizador", "teaser", "reaction", "react", "bastidores"]) {
         return false;
     }
+    // Uma palavra trocada já é outra coisa: "Can't Make a Joke" é paródia de "Can't Take a Joke".
+    let main = t.name.split(" (").next().and_then(|n| n.split(" - ").next()).unwrap_or(&t.name);
+    if !words(main).iter().all(|w| title.contains(w)) || other_version(&words(&t.name), &title) > 0 {
+        return false;
+    }
     let glue = |s: &str| words(s).concat();
     let channel = glue(&g.artist_line());
     let channel = ["vevo", "oficial", "official"].iter().fold(channel.as_str(), |c, end| c.strip_suffix(end).unwrap_or(c));
@@ -375,12 +380,15 @@ fn score(want: &Track, got: &Track, official: bool, slack: i32) -> Option<i32> {
     s += if !artist.is_empty() && artist.iter().all(|w| all.contains(w)) { 30 } else { 0 };
     s += if official { 25 } else { 0 };
     // Versões alteradas só servem quando a original também é uma.
-    for w in ["live", "vivo", "cover", "karaoke", "remix", "slowed", "sped", "nightcore", "instrumental", "8d", "reverb", "bass"] {
-        if all.iter().any(|a| a == w) != title.iter().any(|a| a == w) {
-            s -= 35;
-        }
-    }
-    Some(s)
+    Some(s - 35 * other_version(&title, &all))
+}
+
+/// Quantas marcas de versão alterada estão em só um dos dois.
+fn other_version(a: &[String], b: &[String]) -> i32 {
+    ["live", "vivo", "cover", "karaoke", "remix", "slowed", "sped", "nightcore", "instrumental", "8d", "reverb", "bass", "parody", "paródia"]
+        .iter()
+        .filter(|w| a.iter().any(|x| x == *w) != b.iter().any(|x| x == *w))
+        .count() as i32
 }
 
 /// O vídeo do YouTube que corresponde a uma faixa do Spotify.
@@ -604,6 +612,14 @@ mod tests {
             assert_eq!(pick_clip(&want, &[lyric.clone(), c.clone()], true).as_deref(), c.1.uri.strip_prefix("youtube:"));
         }
         assert_eq!(pick_clip(&want, &[(false, t("Lil Yachty - Poland (Official Video)", "Lil Yachty", 400))], true), None);
+        for (want, got) in [
+            (t("Can't Take A Joke", "Drake", 163), t("Can't Make a Joke - Official Music Video (Rocket League Drake Parody)", "Outro", 160)),
+            (t("On My Own (sped up)", "Darci", 143), t("Darci - On My Own (Skeler Remix) (Official)", "Darci", 150)),
+        ] {
+            assert_eq!(pick_clip(&want, &[(false, got)], true), None, "{}", want.name);
+        }
+        let got = t("Apashe - Majesty (ft. Wasiu) [Official Music Video]", "Trap City", 267);
+        assert!(pick_clip(&t("Majesty (feat. Wasiu)", "Apashe", 267), &[(false, got)], true).is_some());
     }
 
     #[test]
