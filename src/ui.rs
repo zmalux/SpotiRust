@@ -585,6 +585,10 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_solo_key(key);
             w.set_solo_text(text.into());
         }
+        UiMsg::Startup(on) => {
+            w.set_can_start(on.is_some());
+            w.set_startup(on.unwrap_or(false));
+        }
         UiMsg::Discord { on, text } => {
             w.set_discord_on(on);
             w.set_discord_text(text.into());
@@ -784,6 +788,7 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_panel_changed, |v| Cmd::Panel(v));
     on!(on_set_soloist, |v| Cmd::SetSoloist(v));
     on!(on_soloist_key, |k| Cmd::SoloistKey(k.into()));
+    on!(on_set_startup, |v| Cmd::SetStartup(v));
     on!(on_set_discord, |v| Cmd::SetDiscord(v));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
     on!(on_set_substitute, |v| Cmd::SetSubstitute(v));
@@ -928,6 +933,11 @@ pub fn icons() {
     for ms in [0, 300, 1500] {
         Timer::single_shot(Duration::from_millis(ms), crate::win::set_icons);
     }
+}
+
+/// Junto com o Windows, o app espera na barra de tarefas, sem cobrir a tela.
+pub fn minimize() {
+    with(|ui| ui.win.window().set_minimized(true));
 }
 
 /// Libera janelas e imagens antes de a thread terminar.

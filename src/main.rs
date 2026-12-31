@@ -31,9 +31,15 @@ mod wnp;
 use slint::ComponentHandle;
 use std::time::Duration;
 
+/// Abre minimizado; é assim que o Windows o chama ao ligar.
+pub const QUIET: &str = "--minimizado";
+
 fn main() -> anyhow::Result<()> {
     engine::init_logging();
     guard::harden();
+    #[cfg(windows)]
+    win::announce();
+    let quiet = std::env::args().any(|a| a == QUIET);
     let demo = std::env::args().any(|a| a == "--demo");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -47,6 +53,9 @@ fn main() -> anyhow::Result<()> {
     let _ = tx.send(app::Cmd::Start);
 
     win.show()?;
+    if quiet {
+        ui::minimize();
+    }
     ui::icons();
     // Só termina com quit_event_loop, para fechar a janela da letra não encerrar o app.
     slint::run_event_loop_until_quit()?;

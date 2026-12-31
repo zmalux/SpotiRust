@@ -160,6 +160,8 @@ export component AppWindow inherits Window {
     in property <bool> solo-on;
     in property <bool> solo-key;
     in property <string> solo-text;
+    in property <bool> can-start;
+    in property <bool> startup;
     in property <bool> discord-on;
     in property <string> discord-text;
     in property <image> video-frame;
@@ -232,6 +234,7 @@ export component AppWindow inherits Window {
     callback panel-changed(bool);
     callback set-soloist(bool);
     callback soloist-key(string);
+    callback set-startup(bool);
     callback set-discord(bool);
     callback sort-by(int);
     callback wheel(float);
@@ -827,6 +830,17 @@ export component AppWindow inherits Window {
                                 }
                                 Text { text: root.solo-text; color: Theme.text; wrap: word-wrap; }
                                 Rectangle { height: 6px; }
+                                if root.can-start: VerticalLayout {
+                                    spacing: 12px;
+                                    SectionTitle { text: "Windows"; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 12px;
+                                        VerticalLayout { alignment: center; Toggle { label: "Abrir junto com o Windows"; checked: root.startup; toggled(on) => { root.set-startup(on); } } }
+                                        Text { text: "Abrir junto com o Windows, minimizado"; color: Theme.text; vertical-alignment: center; }
+                                    }
+                                    Rectangle { height: 6px; }
+                                }
                                 SectionTitle { text: "Atividade no Discord"; }
                                 HorizontalLayout {
                                     alignment: start;

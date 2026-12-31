@@ -10,10 +10,14 @@ As imagens desta página usam o catálogo fictício do modo de demonstração.
 
 ## Baixar e usar
 
-1. Baixe o `spotirust.exe` na página de [Releases](https://github.com/zmalux/SpotiRust/releases). Não precisa instalar.
-2. Abra e clique em **Entrar com o Spotify**. O navegador abre, você autoriza e volta para o app.
+1. Baixe o `SpotiRust-instalador.exe` na página de [Releases](https://github.com/zmalux/SpotiRust/releases) e abra. Ele instala só para você, sem pedir administrador. O executável não tem assinatura paga, então o Windows pode avisar na primeira vez.
+2. Abra o SpotiRust e clique em **Entrar com o Spotify**. O navegador abre, você autoriza e volta para o app.
 
 É preciso ter **Spotify Premium**. Em algumas contas o Spotify recusa a chave de áudio para clientes não oficiais ([librespot #1649](https://github.com/librespot-org/librespot/issues/1649)). Quando isso acontece, o app procura a mesma música no YouTube pelo título, artista e duração e toca de lá, com a sua biblioteca igual. Pode vir outra versão da música, e dá para desligar em Configurações.
+
+Prefere não instalar? O `spotirust.exe`, na mesma página, é o app inteiro num arquivo só.
+
+Para o app abrir junto com o Windows, minimizado, marque a opção no instalador ou em Configurações. Desinstalar tira o app e essa opção; suas preferências ficam em `%APPDATA%\SpotiRust` até você apagar a pasta.
 
 Para conhecer sem conta, rode `spotirust.exe --demo`.
 
@@ -142,7 +146,8 @@ No Linux, instale antes `libasound2-dev` e `libfontconfig-dev`.
 | `src/ext.rs`, `src/tools.rs` | Player dessas fontes e a reserva com o yt-dlp |
 | `src/decode.rs` | Decodificador do áudio externo, com pulos exatos |
 | `src/clip.rs`, `src/fmp4.rs` | Videoclipe: leitura por trechos, decodificação e sincronia |
-| `src/guard.rs`, `src/win.rs` | Proteções do processo, credencial cifrada e ícone |
+| `src/guard.rs`, `src/win.rs` | Proteções do processo, credencial cifrada, ícone e início com o Windows |
+| `instalador/spotirust.iss` | Instalador, feito com o Inno Setup |
 | `src/plugins.rs`, `src/theme.rs`, `src/market.rs`, `src/lyrics.rs`, `src/wnp.rs` | Plugins, temas, letras e WebNowPlaying |
 
 ## Seus dados

@@ -16,6 +16,7 @@ Use [Report a vulnerability](https://github.com/zmalux/SpotiRust/security/adviso
 **Downloads**
 - Só HTTPS, inclusive nos redirecionamentos. O áudio só vem dos servidores do YouTube e do SoundCloud.
 - O yt-dlp só roda se a lista de somas tiver a assinatura OpenPGP do projeto dele e o arquivo bater com a soma. O QuickJS tem versão e soma fixas no código.
+- O Soloist, player opcional do Spotify, vem do endereço oficial e, no Windows, só roda com assinatura digital válida da Spotify AB. A chave dele entra pela entrada padrão, nunca pela linha de comando.
 - Imagens têm limite de tamanho ao serem abertas.
 
 **Conta**
@@ -26,12 +27,12 @@ Use [Report a vulnerability](https://github.com/zmalux/SpotiRust/security/adviso
 - Cada release traz `SHA256SUMS` e um atestado de origem. Para conferir:
 
   ```sh
-  gh attestation verify spotirust.exe --repo zmalux/SpotiRust
+  gh attestation verify SpotiRust-instalador.exe --repo zmalux/SpotiRust
   ```
 
 ## Limites
 
-- O código é aberto (GPL-3.0), então engenharia reversa não revela nada que já não esteja aqui. Não há chave nem segredo dentro do executável, e a segurança não depende de esconder o funcionamento.
+- O código é aberto (GPL-3.0), então engenharia reversa não revela nada que já não esteja aqui. Não há chave nem segredo dentro do executável (o ID do Discord é público e não dá acesso a nada), e a segurança não depende de esconder o funcionamento.
 - Um programa malicioso que já rode com o seu usuário do Windows pode ler o que você pode ler, inclusive a credencial.
 - O executável não tem assinatura digital de editora, que é paga. O SmartScreen pode avisar na primeira abertura.
 - Avisos conhecidos em dependências da librespot e por que não afetam o app: [.cargo/audit.toml](.cargo/audit.toml).

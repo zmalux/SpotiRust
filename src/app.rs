@@ -209,6 +209,7 @@ pub enum Cmd {
     SoloistKey(String),
     SoloistForget,
     SetDiscord(bool),
+    SetStartup(bool),
     /// Rádio da faixa atual.
     Radio,
     /// Coluna: 1 título, 2 álbum, 3 duração.
@@ -266,6 +267,8 @@ pub enum UiMsg {
     Settings { bitrate: u16, normalisation: bool, substitute: bool, autoplay: bool, clips: bool },
     /// Player oficial: ligado, com chave guardada e a situação em texto.
     Soloist { on: bool, key: bool, text: String },
+    /// Abre junto com o Windows; `None` em outros sistemas.
+    Startup(Option<bool>),
     /// Atividade no Discord: ligada ou não, e a situação em texto.
     Discord { on: bool, text: String },
     Rows(Vec<TrackRef>, i32),
@@ -585,6 +588,17 @@ impl App {
                 self.cfg.discord = on;
                 self.save();
                 self.toggle_discord();
+            }
+            Cmd::SetStartup(on) => {
+                #[cfg(windows)]
+                if !self.is_demo()
+                    && let Err(e) = crate::win::start_with_windows(crate::win::NAME, on)
+                {
+                    self.toast(format!("Não mudei a inicialização: {e}"));
+                }
+                #[cfg(not(windows))]
+                let _ = on;
+                self.send_startup();
             }
             Cmd::Discord(st) => self.send_discord(st),
             Cmd::ExtReady(uri, r) => self.ext_ready(uri, r),
@@ -1087,7 +1101,10 @@ impl App {
         self.send(UiMsg::Loading(wait));
         match self.page {
             Page::Themes => self.send(UiMsg::Themes(self.themes.clone(), self.cfg.theme.clone())),
-            Page::Settings => self.handle(Cmd::RefreshDevices),
+            Page::Settings => {
+                self.send_startup();
+                self.handle(Cmd::RefreshDevices);
+            }
             _ => {}
         }
         if !wait {
@@ -1820,6 +1837,14 @@ impl App {
             Failed(e) => format!("Não funcionou: {e}."),
         };
         self.send(UiMsg::Soloist { on: self.cfg.soloist, key: soloist::has_key(&self.dir), text });
+    }
+
+    fn send_startup(&self) {
+        #[cfg(windows)]
+        let on = Some(crate::win::starts_with_windows(crate::win::NAME));
+        #[cfg(not(windows))]
+        let on = None;
+        self.send(UiMsg::Startup(on));
     }
 
     fn toggle_discord(&mut self) {

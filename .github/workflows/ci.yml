@@ -34,6 +34,40 @@ jobs:
         with:
           name: spotirust-windows-x64
           path: target/release/spotirust.exe
+      - name: Instalador
+        shell: pwsh
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersao=$v" instalador\spotirust.iss
+          if ($LASTEXITCODE) { throw "o instalador não compilou" }
+      - name: Instalar, abrir e desinstalar
+        shell: pwsh
+        run: |
+          $env:SPOTIRUST_HOME = "$env:RUNNER_TEMP\perfil-instalado"
+          $dir = "$env:LOCALAPPDATA\Programs\SpotiRust"
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          function Inicio { (Get-ItemProperty $run -ErrorAction Ignore).SpotiRust }
+          $p = Start-Process target\instalador\SpotiRust-instalador.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=inicio" -Wait -PassThru
+          if ($p.ExitCode) { throw "instalação: código $($p.ExitCode)" }
+          if ((Get-FileHash "$dir\SpotiRust.exe").Hash -ne (Get-FileHash target\release\spotirust.exe).Hash) { throw "o app instalado é outro" }
+          if ((Inicio) -ne "`"$dir\SpotiRust.exe`" --minimizado") { throw "início com o Windows: $(Inicio)" }
+          if (!(Test-Path "$([Environment]::GetFolderPath('Programs'))\SpotiRust.lnk")) { throw "faltou o atalho" }
+          $app = Start-Process "$dir\SpotiRust.exe" "--demo --minimizado" -PassThru
+          Start-Sleep 5
+          if ($app.HasExited) { throw "o app instalado fechou sozinho" }
+          # Com o app aberto o instalador precisa parar, em vez de deixar a troca pela metade.
+          $p = Start-Process target\instalador\SpotiRust-instalador.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+          if (!$p.ExitCode) { throw "instalou por cima do app aberto" }
+          Stop-Process $app
+          Wait-Process $app.Id -ErrorAction Ignore
+          Start-Process "$dir\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          for ($i = 0; (Test-Path "$dir\SpotiRust.exe") -and $i -lt 20; $i++) { Start-Sleep 1 }
+          if ((Test-Path "$dir\SpotiRust.exe") -or (Inicio)) { throw "a desinstalação deixou restos" }
+          "Instalador: {0:N1} MB, instala, abre e desinstala" -f ((Get-Item target\instalador\SpotiRust-instalador.exe).Length/1MB) | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: instalador-windows-x64
+          path: target/instalador/SpotiRust-instalador.exe
       # Os testes vão junto, para rodar num PC de verdade.
       - shell: pwsh
         run: |
@@ -90,13 +124,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: spotirust-windows-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: instalador-windows-x64
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with: { subject-path: spotirust.exe }
+        with: { subject-path: "*.exe" }
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum spotirust.exe > SHA256SUMS
+          sha256sum spotirust.exe SpotiRust-instalador.exe > SHA256SUMS
           # A release pode já existir, quando a tag nasce na página do GitHub.
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --title "SpotiRust $GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" spotirust.exe SHA256SUMS --clobber
+          gh release upload "$GITHUB_REF_NAME" SpotiRust-instalador.exe spotirust.exe SHA256SUMS --clobber
