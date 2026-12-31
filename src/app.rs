@@ -208,7 +208,7 @@ pub enum Cmd {
     SetSoloist(bool),
     SoloistKey(String),
     SoloistForget,
-    DiscordId(String),
+    SetDiscord(bool),
     /// Rádio da faixa atual.
     Radio,
     /// Coluna: 1 título, 2 álbum, 3 duração.
@@ -266,8 +266,8 @@ pub enum UiMsg {
     Settings { bitrate: u16, normalisation: bool, substitute: bool, autoplay: bool, clips: bool },
     /// Player oficial: ligado, com chave guardada e a situação em texto.
     Soloist { on: bool, key: bool, text: String },
-    /// Atividade no Discord: há um ID guardado e a situação em texto.
-    Discord { id: bool, text: String },
+    /// Atividade no Discord: ligada ou não, e a situação em texto.
+    Discord { on: bool, text: String },
     Rows(Vec<TrackRef>, i32),
     Stats(String),
     UpNext(Option<TrackRef>),
@@ -581,12 +581,9 @@ impl App {
                 soloist::forget(&self.dir);
                 self.send_solo();
             }
-            Cmd::DiscordId(id) => {
-                if id.trim().is_empty() {
-                    discord::forget(&self.dir);
-                } else if let Err(e) = discord::save_id(&self.dir, &id) {
-                    return self.toast(format!("Não guardei: {e:#}."));
-                }
+            Cmd::SetDiscord(on) => {
+                self.cfg.discord = on;
+                self.save();
                 self.toggle_discord();
             }
             Cmd::Discord(st) => self.send_discord(st),
@@ -889,6 +886,7 @@ impl App {
         self.toggle_wnp();
         if !self.is_demo() {
             self.toggle_solo();
+            discord::clean(&self.dir);
             self.toggle_discord();
         } else {
             self.send_solo();
@@ -1828,24 +1826,24 @@ impl App {
         if let Some(t) = self.discord_task.take() {
             t.abort();
         }
-        match discord::load_id(&self.dir) {
-            Some(id) => {
+        match self.cfg.discord {
+            true => {
                 let (rx, tx) = (self.song_tx.subscribe(), self.tx.clone());
-                self.discord_task = Some(tokio::spawn(discord::run(id, rx, move |s| drop(tx.send(Cmd::Discord(s))))));
+                self.discord_task = Some(tokio::spawn(discord::run(discord::APP_ID.into(), rx, move |s| drop(tx.send(Cmd::Discord(s))))));
                 self.publish();
             }
-            None => self.send_discord(discord::Status::Off),
+            false => self.send_discord(discord::Status::Off),
         }
     }
 
     fn send_discord(&self, st: discord::Status) {
         let text = match st {
-            discord::Status::Off => "Desligado. Cole o Application ID do seu app do Discord para ligar.",
+            discord::Status::Off => "Desligado.",
             discord::Status::Waiting => "Esperando o Discord abrir neste computador.",
             discord::Status::On => "Ligado. O Discord mostra a música que está tocando.",
-            discord::Status::BadId => "O Discord não reconhece este ID. Confira e cole de novo.",
+            discord::Status::BadId => "O Discord recusou o SpotiRust. Atualize o app.",
         };
-        self.send(UiMsg::Discord { id: st != discord::Status::Off, text: text.into() });
+        self.send(UiMsg::Discord { on: st != discord::Status::Off, text: text.into() });
     }
 
     fn track_changed(&mut self) {

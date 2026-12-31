@@ -1,9 +1,8 @@
 //! Mostra no Discord a música que está tocando, pelo canal local do próprio Discord.
 //!
-//! O ID do aplicativo é de cada pessoa. Ele fica cifrado em `discord.dat`, nunca no
-//! código, no config.json nem nos registros. Nenhum token ou segredo é usado.
+//! O ID só identifica o aplicativo e o nome dele; não dá acesso a nenhuma conta. Nenhum
+//! token ou segredo é usado.
 
-use crate::{config, guard};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -12,7 +11,8 @@ use tokio::{
     sync::watch,
 };
 
-const FILE: &str = "discord.dat";
+/// O aplicativo "SpotiRust" no Discord.
+pub const APP_ID: &str = "1587971370132967447";
 /// O Discord aceita cinco trocas a cada vinte segundos.
 const PACE: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(20);
@@ -37,7 +37,6 @@ impl Song {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Status {
-    /// Sem ID guardado.
     Off,
     Waiting,
     On,
@@ -45,32 +44,11 @@ pub enum Status {
     BadId,
 }
 
-pub fn load_id(home: &Path) -> Option<String> {
-    // Um ID posto à mão num arquivo de texto é cifrado, e o texto some.
-    let plain = home.join("discord-id.txt");
-    if let Ok(t) = std::fs::read_to_string(&plain) {
-        match save_id(home, &t) {
-            Ok(()) => drop(std::fs::remove_file(&plain)),
-            Err(e) => log::warn!("discord-id.txt: {e:#}"),
-        }
+/// A 0.4.0 guardava o ID em arquivo.
+pub fn clean(home: &Path) {
+    for f in ["discord.dat", "discord-id.txt"] {
+        let _ = std::fs::remove_file(home.join(f));
     }
-    let raw = std::fs::read(home.join(FILE)).ok()?;
-    let id = guard::unseal(&raw).ok().and_then(|v| String::from_utf8(v).ok())?;
-    valid(&id).then_some(id)
-}
-
-pub fn save_id(home: &Path, id: &str) -> Result<()> {
-    let id = id.trim();
-    ensure!(valid(id), "o Application ID tem só números, de 17 a 20 dígitos");
-    config::write_private(&home.join(FILE), &guard::seal(id.as_bytes())?)
-}
-
-pub fn forget(home: &Path) {
-    let _ = std::fs::remove_file(home.join(FILE));
-}
-
-fn valid(id: &str) -> bool {
-    (17..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Os textos do Discord vão de 2 a 128 caracteres.
@@ -239,26 +217,6 @@ mod tests {
         assert!(!s.same(&Song { title: "Outra".into(), ..song() }));
     }
 
-    #[test]
-    fn the_id_stays_out_of_the_config() {
-        let dir = std::env::temp_dir().join(format!("spotirust-discord-{}", std::process::id()));
-        for bad in ["", "123", "12345678901234567a", "https://discord.com/1", "123456789012345678901"] {
-            assert!(save_id(&dir, bad).is_err(), "{bad}");
-        }
-        save_id(&dir, " 123456789012345678 ").unwrap();
-        config::Config::default().save(&dir).unwrap();
-        assert_eq!(load_id(&dir).unwrap(), "123456789012345678");
-        assert!(!std::fs::read_to_string(dir.join("config.json")).unwrap().contains("123456789012345678"));
-        #[cfg(windows)]
-        assert!(!std::fs::read(dir.join(FILE)).unwrap().windows(18).any(|w| w == b"123456789012345678"));
-        std::fs::write(dir.join("discord-id.txt"), "223456789012345678\r\n").unwrap();
-        assert_eq!(load_id(&dir).unwrap(), "223456789012345678");
-        assert!(!dir.join("discord-id.txt").exists());
-        forget(&dir);
-        assert!(load_id(&dir).is_none());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn talks_to_discord_and_clears_on_pause() {
         let (a, mut b) = tokio::io::duplex(1 << 16);
@@ -273,14 +231,13 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// Com o Discord aberto e o ID em `DISCORD_ID`. Não mostra nada no perfil.
+    /// Com o Discord aberto. Não mostra nada no perfil.
     #[tokio::test]
     #[ignore = "precisa do Discord aberto"]
     async fn live_accepts_the_id() {
-        let id = std::env::var("DISCORD_ID").expect("defina DISCORD_ID");
         let (_song, rx) = watch::channel(None);
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run(id, rx, move |s| { let _ = tx.send(s); }));
+        let task = tokio::spawn(run(APP_ID.into(), rx, move |s| { let _ = tx.send(s); }));
         assert_eq!(seen.recv().await, Some(Status::Waiting));
         let next = tokio::time::timeout(Duration::from_secs(8), seen.recv()).await.expect("o Discord está aberto?");
         assert_eq!(next, Some(Status::On));

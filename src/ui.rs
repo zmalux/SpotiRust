@@ -585,8 +585,8 @@ fn apply(ui: &Rc<Ui>, m: UiMsg) {
             w.set_solo_key(key);
             w.set_solo_text(text.into());
         }
-        UiMsg::Discord { id, text } => {
-            w.set_discord_on(id);
+        UiMsg::Discord { on, text } => {
+            w.set_discord_on(on);
             w.set_discord_text(text.into());
         }
         UiMsg::Settings { bitrate, normalisation, substitute, autoplay, clips } => {
@@ -784,7 +784,7 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
     on!(on_panel_changed, |v| Cmd::Panel(v));
     on!(on_set_soloist, |v| Cmd::SetSoloist(v));
     on!(on_soloist_key, |k| Cmd::SoloistKey(k.into()));
-    on!(on_discord_id, |id| Cmd::DiscordId(id.into()));
+    on!(on_set_discord, |v| Cmd::SetDiscord(v));
     on!(on_set_normalisation, |v| Cmd::SetNormalisation(v));
     on!(on_set_substitute, |v| Cmd::SetSubstitute(v));
     on!(on_sort_by, |c| Cmd::Sort(c));
@@ -861,13 +861,10 @@ pub fn build(tx: UnboundedSender<Cmd>, rt: Handle) -> Result<AppWindow> {
             "video" => Cmd::Nav(Page::Video),
             "radio" => Cmd::Radio,
             "solo-forget" => Cmd::SoloistForget,
-            "solo-page" | "discord-page" => {
-                let url = if a == "solo-page" { crate::soloist::KEY_PAGE } else { "https://discord.com/developers/applications" };
-                match crate::guard::open_url(url) {
-                    Ok(()) => return,
-                    Err(e) => Cmd::Toast(format!("Não abri o navegador: {e}")),
-                }
-            }
+            "solo-page" => match crate::guard::open_url(crate::soloist::KEY_PAGE) {
+                Ok(()) => return,
+                Err(e) => Cmd::Toast(format!("Não abri o navegador: {e}")),
+            },
             "fetch-themes" => Cmd::FetchThemes,
             "full" => {
                 if let Some(w) = weak.upgrade() {

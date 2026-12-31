@@ -232,7 +232,7 @@ export component AppWindow inherits Window {
     callback panel-changed(bool);
     callback set-soloist(bool);
     callback soloist-key(string);
-    callback discord-id(string);
+    callback set-discord(bool);
     callback sort-by(int);
     callback wheel(float);
     callback set-bitrate(int);
@@ -810,7 +810,7 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Player oficial do Spotify"; }
-                                Note { text: "O Soloist é um player do próprio Spotify, para contas Premium. Use se as músicas do Spotify não tocarem direto. A chave é só sua: não mande para ninguém."; }
+                                Note { text: "O Soloist é um player do próprio Spotify, para contas Premium. É opcional: sem ele, as músicas recusadas vêm do YouTube. A chave é só sua: não mande para ninguém."; }
                                 if root.solo-key: HorizontalLayout {
                                     alignment: start;
                                     spacing: 12px;
@@ -830,14 +830,11 @@ export component AppWindow inherits Window {
                                 SectionTitle { text: "Atividade no Discord"; }
                                 HorizontalLayout {
                                     alignment: start;
-                                    spacing: 10px;
-                                    TextButton { text: "Criar app no Discord"; clicked => { root.action("discord-page"); } }
-                                    discord-field := Field { width: 280px; height: 34px; secret: true; placeholder: root.discord-on ? "ID guardado. Cole outro para trocar" : "Application ID"; accepted(t) => { root.discord-id(t); self.text = ""; } cancelled => { keys.focus(); } }
-                                    TextButton { text: "Guardar"; primary: true; enabled: discord-field.text != ""; clicked => { root.discord-id(discord-field.text); discord-field.text = ""; } }
-                                    if root.discord-on: TextButton { text: "Desligar"; clicked => { root.discord-id(""); } }
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; Toggle { label: "Mostrar no Discord o que estou ouvindo"; checked: root.discord-on; toggled(on) => { root.set-discord(on); } } }
+                                    Text { text: "Mostrar no Discord o que estou ouvindo"; color: Theme.text; vertical-alignment: center; }
                                 }
-                                Text { text: root.discord-text; color: Theme.text; wrap: word-wrap; }
-                                Note { text: "O ID fica cifrado neste computador. O Discord o informa a quem vê a sua atividade."; }
+                                Note { text: root.discord-text; }
                                 Rectangle { height: 6px; }
                                 SectionTitle { text: "Atalhos"; }
                                 Note { text: "Espaço: tocar ou pausar   ·   ← →: 5 s   ·   Ctrl+← →: trocar de música   ·   Ctrl+↑ ↓: volume\nM: curtir   ·   / ou Ctrl+K: buscar   ·   j k gg G: rolar   ·   H L: voltar e avançar   ·   B: salvar ponto\nA e S: marcar início e fim do trecho repetido   ·   D: limpar   ·   F11: tela cheia"; }

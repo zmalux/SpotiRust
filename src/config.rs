@@ -27,6 +27,8 @@ pub struct Config {
     pub autoplay: bool,
     /// Toca o Spotify pelo Soloist, o player oficial sem janela.
     pub soloist: bool,
+    /// Mostra no Discord a música que está tocando.
+    pub discord: bool,
     /// Mostra o clipe no painel da música quando houver.
     pub clips: bool,
     /// Quando o Spotify recusou o áudio pela última vez, em segundos desde 1970.
@@ -49,6 +51,7 @@ impl Default for Config {
             substitute: true,
             autoplay: true,
             soloist: false,
+            discord: true,
             clips: true,
             refused_at: 0,
             plugins: BTreeMap::new(),

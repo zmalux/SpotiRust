@@ -74,7 +74,7 @@ A chave é de cada pessoa. Ela vai direto para o Soloist, que a guarda, e não p
 
 ### Discord
 
-Crie um aplicativo no [portal do Discord](https://discord.com/developers/applications), copie o "Application ID" e cole em Configurações. O nome dado ao aplicativo é o que aparece depois de "Ouvindo". O ID fica cifrado no computador, e nenhum token é pedido. O próprio Discord informa o ID a quem vê a atividade.
+Com o Discord aberto no computador, a música aparece no perfil sem configurar nada, enquanto toca. Para não mostrar, desligue em Configurações.
 
 ## Plugins do Spicetify
 

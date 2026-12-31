@@ -12,7 +12,7 @@ pub fn harden() {
 /// Só links https dos serviços conhecidos e sem caractere que um shell interprete.
 /// Parte destes endereços vem de respostas da internet.
 pub fn safe_url(url: &str) -> bool {
-    const HOSTS: [&str; 7] = ["developer.spotify.com", "discord.com", "open.spotify.com", "youtube.com", "www.youtube.com", "music.youtube.com", "soundcloud.com"];
+    const HOSTS: [&str; 6] = ["developer.spotify.com", "open.spotify.com", "youtube.com", "www.youtube.com", "music.youtube.com", "soundcloud.com"];
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let host = rest.split('/').next().unwrap_or_default();
     HOSTS.contains(&host) && url.len() < 2048 && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/:?=%".contains(&b))
