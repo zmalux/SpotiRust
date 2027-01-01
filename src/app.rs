@@ -2365,7 +2365,6 @@ impl App {
                 discord::Song {
                     title: t.name.clone(),
                     artist: t.artist_line(),
-                    album: t.album.clone(),
                     cover: t.cover_large.clone(),
                     start,
                     end: start + t.duration_ms as u64,

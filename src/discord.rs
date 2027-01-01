@@ -21,7 +21,6 @@ const RETRY: Duration = Duration::from_secs(20);
 pub struct Song {
     pub title: String,
     pub artist: String,
-    pub album: String,
     pub cover: String,
     /// Início e fim, em milissegundos desde 1970: o Discord anima a barra sozinho.
     pub start: u64,
@@ -63,14 +62,15 @@ fn text(s: &str) -> Option<String> {
 
 fn activity(s: &Song) -> Value {
     let mut a = json!({"type": 2, "details": text(&s.title), "state": text(&s.artist), "instance": false});
+    // Na linha curta do perfil o Spotify mostra o artista; sem isto o Discord mostra o nome do app.
+    if !a["state"].is_null() {
+        a["status_display_type"] = 1.into();
+    }
     if s.end > s.start {
         a["timestamps"] = json!({"start": s.start, "end": s.end});
     }
     if s.cover.starts_with("https://") && s.cover.len() <= 256 {
         a["assets"] = json!({"large_image": s.cover});
-        if let Some(t) = text(&s.album) {
-            a["assets"]["large_text"] = t.into();
-        }
     }
     a
 }
@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     fn song() -> Song {
-        Song { title: "Show Me Love".into(), artist: "Robin S".into(), album: "Show Me Love".into(), cover: "https://i.scdn.co/image/a".into(), start: 1_000, end: 253_000 }
+        Song { title: "Show Me Love".into(), artist: "Robin S".into(), cover: "https://i.scdn.co/image/a".into(), start: 1_000, end: 253_000 }
     }
 
     #[test]
@@ -201,7 +201,9 @@ mod tests {
         assert_eq!(a["type"], 2);
         assert_eq!((&a["details"], &a["state"]), (&json!("Show Me Love"), &json!("Robin S")));
         assert_eq!(a["timestamps"], json!({"start": 1000, "end": 253000}));
-        assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/a");
+        assert_eq!(a["assets"], json!({"large_image": "https://i.scdn.co/image/a"}));
+        assert_eq!(a["status_display_type"], 1);
+        assert!(activity(&Song { title: "Só título".into(), ..Default::default() }).get("status_display_type").is_none());
         let odd = activity(&Song { title: "x".repeat(300), artist: "U".into(), cover: "demo:1".into(), ..Default::default() });
         assert_eq!(odd["details"].as_str().unwrap().chars().count(), 128);
         assert_eq!(odd["state"].as_str().unwrap().chars().count(), 2);
